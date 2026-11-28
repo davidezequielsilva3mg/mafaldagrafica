@@ -3385,16 +3385,35 @@ function CosteoImpresora({ impId, nombre, showToast }) {
   const productos = insumos.filter(i => i.impresoraId === impId).sort((a,b) => (a.nombre||"").localeCompare(b.nombre||""));
   const materiasOrd = [...materias].sort((a,b) => (a.nombre||"").localeCompare(b.nombre||""));
   const calcPf = pf ? costoImpresoraArticulo(pf, materias, costoImp) : null;
-  const precioPf = calcPf ? precioConMargen(calcPf.total, pf.margen) : 0;
+  const costoPf = calcPf?.total || 0;
+  // % de ganancia ↔ precio estimado: manda el último que escribiste
+  const margenPf = !pf ? "" : pf.ultimo === "estimado"
+    ? (costoPf > 0 && parseFloat(pf.estimado) > 0 ? String(Math.round((parseFloat(pf.estimado) / costoPf - 1) * 1000) / 10) : "")
+    : pf.margen;
+  const estimadoPf = !pf ? "" : pf.ultimo === "estimado" ? pf.estimado
+    : (parseFloat(pf.margen) > 0 && costoPf > 0 ? String(precioConMargen(costoPf, pf.margen)) : "");
+  const ventaPf = !pf ? "" : pf.ventaManual ? pf.precioVenta : estimadoPf;
+  const categoriasProd = [...new Set(insumos.map(i => (i.categoria||"").trim()).filter(Boolean))].sort((a,b) => a.localeCompare(b));
+  const nuevoPf = () => setPf({ nombre:"", codigo:"", categoria: nombre, cobro: f.unidad === "m2" ? "m2" : "unidad", materiaId:"", materiaCant:"1", impresiones:"1",
+    margen:"", estimado:"", ultimo:"margen", ventaManual:false, precioVenta:"", precioGremio:"", escalas:[] });
+  const editarPf = (p) => setPf({ fireId:p.fireId, nombre:p.nombre||"", codigo:p.codigo||"", categoria:p.categoria||"", cobro: cobroDe(p) === "m2" ? "m2" : "unidad",
+    materiaId:p.materiaId||"", materiaCant:String(p.materiaCant ?? 1), impresiones:String(p.impresiones ?? 1),
+    margen:String(p.margen || ""), estimado:String(p.precioEstimado || p.precioVenta || ""), ultimo: p.precioAuto ? "margen" : "estimado",
+    ventaManual: !p.precioAuto && !!p.precioEstimado && p.precioEstimado !== p.precioVenta, precioVenta: String(p.precioVenta || ""),
+    precioGremio: p.precioGremio ? String(p.precioGremio) : "", escalas: p.escalas || [] });
   const guardarProducto = async () => {
     if (!(pf.nombre||"").trim()) { showToast("Poné el nombre del producto", "error"); return; }
-    if (!(parseFloat(pf.margen) > 0)) { showToast("Poné el % de ganancia", "error"); return; }
+    const venta = parseFloat(ventaPf) || 0;
+    if (!(venta > 0)) { showToast("Poné el % de ganancia, el precio estimado o el precio de venta", "error"); return; }
     if (dirty) await guardarCosteo(true);
-    const datos = { nombre: pf.nombre.trim(), tipo:"elaborado", cobro: f.unidad === "m2" ? "m2" : "unidad", costoModo:"impresora", impresoraId: impId,
-      materiaId: pf.materiaId || "", materiaCant: parseFloat(pf.materiaCant)||1, impresiones: parseFloat(pf.impresiones)||1,
-      margen: parseFloat(pf.margen)||0, precioAuto:true, precioCompra: Math.round(calcPf.total * 100) / 100, precioVenta: precioPf };
+    // Si el precio de venta sale del % de ganancia, se recalcula solo cuando cambian los costos; si no, queda fijo
+    const precioAuto = !pf.ventaManual && pf.ultimo !== "estimado" && parseFloat(pf.margen) > 0;
+    const datos = { nombre: pf.nombre.trim(), codigo: (pf.codigo||"").trim(), categoria: (pf.categoria||"").trim(), tipo:"elaborado", cobro: pf.cobro,
+      costoModo:"impresora", impresoraId: impId, materiaId: pf.materiaId || "", materiaCant: parseFloat(pf.materiaCant)||1, impresiones: parseFloat(pf.impresiones)||1,
+      margen: parseFloat(margenPf)||0, precioAuto, precioCompra: Math.round(costoPf * 100) / 100, precioVenta: venta, precioEstimado: parseFloat(estimadoPf)||0,
+      precioGremio: parseFloat(pf.precioGremio)||0, escalas: pf.cobro === "unidad" ? limpiarEscalas(pf.escalas) : [] };
     if (pf.fireId) await updateDoc(doc(db, "insumos", pf.fireId), datos);
-    else await addDoc(collection(db, "insumos"), { ...datos, codigo:"", categoria: nombre, stock:0, stockMinimo:0, precioGremio:0, escalas:[], serviciosIncl:[], parteFija:[], receta:[] });
+    else await addDoc(collection(db, "insumos"), { ...datos, stock:0, stockMinimo:0, serviciosIncl:[], parteFija:[], receta:[] });
     showToast(pf.fireId ? "Producto actualizado ✅" : "Producto agregado a Productos ✅");
     setPf(null);
   };
@@ -3456,60 +3475,108 @@ function CosteoImpresora({ impId, nombre, showToast }) {
             <div style={{ fontWeight:800, fontSize:15, color:"#1a2340" }}>🏷️ Productos de esta impresora</div>
             <div style={{ fontSize:12, color:"#a09080" }}>Material (de Materias primas) + costo de impresión + % de ganancia. Se guardan en Servicios y Productos → Productos.</div>
           </div>
-          {!pf && <button onClick={() => setPf({ nombre:"", materiaId:"", materiaCant:"1", impresiones:"1", margen:"" })} style={btnPri("#1a2340")}>➕ Generar producto</button>}
+          {!pf && <button onClick={nuevoPf} style={btnPri("#1a2340")}>➕ Generar producto</button>}
         </div>
 
-        {pf && (
+        {pf && (() => {
+          const sufPf = pf.cobro === "m2" ? "/m²" : "";
+          const g2 = { display:"grid", gridTemplateColumns:"repeat(auto-fit, minmax(180px, 1fr))", gap:10 };
+          const sub = { fontSize:11, fontWeight:700, color:"#a09080", textTransform:"uppercase", letterSpacing:".5px", marginTop:4 };
+          return (
           <div style={{ background:"var(--c-softer)", border:"1.5px dashed var(--c-border)", borderRadius:10, padding:"12px 14px", marginBottom:12, display:"flex", flexDirection:"column", gap:10 }}>
-            <div><label style={prodLbl}>Nombre del producto *</label>
+            <div><label style={prodLbl}>Nombre *</label>
               <input value={pf.nombre} onChange={e => setPf(x => ({ ...x, nombre:e.target.value }))} placeholder="Ej: Foto A4 papel fotográfico brillante" style={inpC} aria-label="Nombre del producto" autoFocus/></div>
-            <div style={{ display:"grid", gridTemplateColumns:"minmax(0,2fr) minmax(0,1fr)", gap:10 }}>
-              <div><label style={prodLbl}>Material</label>
+            <div style={g2}>
+              <div><label style={prodLbl}>Código</label>
+                <input value={pf.codigo} onChange={e => setPf(x => ({ ...x, codigo:e.target.value }))} placeholder="Ej: FA4" style={inpC} aria-label="Código"/></div>
+              <div><label style={prodLbl}>Categoría</label>
+                <input list="categorias-prod-imp" value={pf.categoria} onChange={e => setPf(x => ({ ...x, categoria:e.target.value }))} placeholder="Ej: Fotos" style={inpC} aria-label="Categoría"/>
+                <datalist id="categorias-prod-imp">{categoriasProd.map(c => <option key={c} value={c}/>)}</datalist></div>
+            </div>
+            <div><label style={prodLbl}>¿Cómo se cobra?</label>
+              <div style={{ display:"flex", gap:6 }}>
+                {[["unidad","Por unidad"],["m2","Por m²"]].map(([v, l]) => (
+                  <button key={v} type="button" onClick={() => setPf(x => ({ ...x, cobro:v }))}
+                    style={{ padding:"7px 16px", borderRadius:8, fontSize:13, fontWeight:700, cursor:"pointer", border:`1.5px solid ${pf.cobro===v ? "#1a2340" : "var(--c-border)"}`, background: pf.cobro===v ? "#1a2340" : "#fff", color: pf.cobro===v ? "#fff" : "#4a5568" }}>{l}</button>
+                ))}
+              </div></div>
+
+            <div style={sub}>Costo</div>
+            <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit, minmax(110px, 1fr))", gap:10 }}>
+              <div style={{ gridColumn:"span 2", minWidth:0 }}><label style={prodLbl}>Material</label>
                 <select value={pf.materiaId} onChange={e => setPf(x => ({ ...x, materiaId:e.target.value }))} style={{ ...inpC, cursor:"pointer" }} aria-label="Material">
                   <option value="">— Sin material —</option>
                   {materiasOrd.map(m => <option key={m.fireId} value={m.fireId}>{m.nombre} ({$n(costoUsoMateria(m))} por {unidadUsoMateria(m).replace(/s$/,"")})</option>)}
                 </select></div>
-              <div><label style={prodLbl}>Cant. de material</label>
+              <div><label style={prodLbl}>Cant. material</label>
                 <input type="number" inputMode="decimal" value={pf.materiaCant} onChange={e => setPf(x => ({ ...x, materiaCant:e.target.value }))} style={inpC} aria-label="Cantidad de material"/></div>
+              <div><label style={prodLbl}>Impresiones</label>
+                <input type="number" inputMode="decimal" value={pf.impresiones} onChange={e => setPf(x => ({ ...x, impresiones:e.target.value }))} style={inpC} aria-label="Impresiones" title={`${uni.corto}s · ej: doble faz = 2, A3 = 2 hojas A4`}/></div>
             </div>
-            <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 }}>
-              <div><label style={prodLbl}>Impresiones ({uni.corto}s)</label>
-                <input type="number" inputMode="decimal" value={pf.impresiones} onChange={e => setPf(x => ({ ...x, impresiones:e.target.value }))} style={inpC} aria-label="Impresiones" title="Ej: doble faz = 2, A3 = 2 hojas A4"/></div>
-              <div><label style={prodLbl}>% de ganancia</label>
-                <input type="number" inputMode="decimal" value={pf.margen} onChange={e => setPf(x => ({ ...x, margen:e.target.value }))} placeholder="Ej: 150" style={inpC} aria-label="% de ganancia"/></div>
-            </div>
-            <div style={{ fontSize:13, color:"#4a5568", lineHeight:1.7 }} data-calc-producto>
+            <div style={{ fontSize:13, color:"#4a5568" }} data-calc-producto>
               {calcPf.m ? <>Material {$n(calcPf.mat)}</> : <>Sin material</>}
-              {" "}+ impresión {$n(calcPf.unit)} × {fmtN(parseFloat(pf.impresiones)||1)} = {$n(calcPf.imp)}
-              {" "}→ <b>costo {$n(calcPf.total)}</b>
-              {parseFloat(pf.margen) > 0 && <> · con {pf.margen}% → <b style={{ fontSize:16, color:"var(--c-pri)" }}>{$ar(precioPf)}{f.unidad === "m2" ? "/m²" : ""}</b></>}
+              {" "}+ impresión {$n(calcPf.unit)} × {fmtN(parseFloat(pf.impresiones)||1)} = {$n(calcPf.imp)} → <b>costo {$n(costoPf)}{sufPf}</b>
             </div>
+
+            <div style={sub}>Precio</div>
+            <div style={g2}>
+              <div><label style={prodLbl}>% de ganancia</label>
+                <input type="number" inputMode="decimal" value={margenPf} onChange={e => setPf(x => ({ ...x, margen:e.target.value, ultimo:"margen" }))} placeholder="Ej: 150" aria-label="% de ganancia"
+                  style={{ ...inpC, ...(pf.ultimo === "estimado" ? { background:"#f3f6fb", color:"#1565c0", fontWeight:700 } : {}) }}/></div>
+              <div><label style={prodLbl}>Precio estimado{sufPf}</label>
+                <input type="number" inputMode="decimal" value={estimadoPf} onChange={e => setPf(x => ({ ...x, estimado:e.target.value, ultimo:"estimado" }))} placeholder="$" aria-label="Precio estimado"
+                  style={{ ...inpC, ...(pf.ultimo !== "estimado" ? { background:"#f3f6fb", color:"#1565c0", fontWeight:700 } : {}) }}/></div>
+            </div>
+            <div style={{ fontSize:11, color:"#a09080", marginTop:-4 }}>Escribí el % o el precio estimado: el otro se calcula solo.</div>
+            <div style={g2}>
+              <div><label style={prodLbl}>Precio de venta{sufPf}</label>
+                <input type="number" inputMode="decimal" value={ventaPf} onChange={e => setPf(x => ({ ...x, precioVenta:e.target.value, ventaManual:true }))} placeholder="$" style={{ ...inpC, fontWeight:800, fontSize:15 }} aria-label="Precio de venta"/>
+                {pf.ventaManual && String(ventaPf) !== String(estimadoPf) && estimadoPf !== "" && (
+                  <button type="button" onClick={() => setPf(x => ({ ...x, ventaManual:false }))}
+                    style={{ marginTop:4, background:"#fff", border:"1px solid var(--c-pri)", color:"var(--c-pri)", borderRadius:6, padding:"1px 8px", fontSize:11, fontWeight:700, cursor:"pointer" }}>usar el estimado ({$ar(estimadoPf)})</button>
+                )}</div>
+              <div><label style={prodLbl}>Precio al gremio{sufPf}</label>
+                <input type="number" inputMode="decimal" value={pf.precioGremio} onChange={e => setPf(x => ({ ...x, precioGremio:e.target.value }))} placeholder="$" style={inpC} aria-label="Precio al gremio"/></div>
+            </div>
+            {parseFloat(ventaPf) > 0 && costoPf > 0 && (() => { const g = gananciaPct(costoPf, parseFloat(ventaPf)); return (
+              <div style={{ fontSize:12, color:"#4a5568" }}>Ganancia real con el precio de venta: <b style={{ color: g < 20 ? "#c62828" : "#2e7d32" }}>{g}%</b> ({$ar(parseFloat(ventaPf) - costoPf)} por {pf.cobro === "m2" ? "m²" : "unidad"})</div>
+            ); })()}
+            {pf.cobro === "unidad" && (
+              <details open={(pf.escalas||[]).length > 0} style={{ background:"#fff", border:"1px solid var(--c-border)", borderRadius:8, padding:"8px 12px" }}>
+                <summary style={{ cursor:"pointer", fontSize:13, fontWeight:700, color:"#1a2340" }}>🔻 Precio por cantidad {(pf.escalas||[]).length > 0 && <span style={{ color:"#2e7d32" }}>({pf.escalas.length})</span>}</summary>
+                <div style={{ marginTop:8 }}><EditorEscalas compacto escalas={pf.escalas} onChange={l => setPf(x => ({ ...x, escalas:l }))}/></div>
+              </details>
+            )}
             <div style={{ display:"flex", gap:8, justifyContent:"flex-end" }}>
               <button onClick={() => setPf(null)} style={{ background:"transparent", border:"1.5px solid var(--c-border)", color:"#a09080", borderRadius:8, padding:"8px 14px", fontSize:13, fontWeight:600, cursor:"pointer" }}>Cancelar</button>
               <button onClick={guardarProducto} style={btnPri()}>💾 {pf.fireId ? "Guardar cambios" : "Agregar a Productos"}</button>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {productos.length === 0 ? (
           !pf && <div style={{ padding:"18px 0", textAlign:"center", color:"#a09080", fontSize:13 }}>Todavía no generaste productos para esta impresora.</div>
         ) : (
           <div style={{ overflowX:"auto" }}>
             <table style={{ width:"100%", borderCollapse:"collapse" }}>
-              <thead><tr>{["Producto","Material","Impr.","Costo","Ganancia","Precio",""].map(h => <th key={h} style={prodTh}>{h}</th>)}</tr></thead>
+              <thead><tr>{["Producto","Material","Impr.","Costo","Ganancia","Precio","Gremio",""].map(h => <th key={h} style={prodTh}>{h}</th>)}</tr></thead>
               <tbody>
                 {productos.map(p => {
                   const c = costoImpresoraArticulo(p, materias);
                   return (
                     <tr key={p.fireId}>
-                      <td style={{ ...prodTd, fontWeight:700, color:"#1a2340" }}>{p.nombre}</td>
+                      <td style={{ ...prodTd, fontWeight:700, color:"#1a2340" }}>{p.nombre}
+                        <div style={{ fontSize:11, color:"#a09080", fontWeight:400 }}>{[p.codigo, p.categoria].filter(Boolean).join(" · ")}{escalasDe(p).length > 0 && <span style={{ color:"#2e7d32", fontWeight:700 }}> · 🔻 {escalasDe(p).length} escala{escalasDe(p).length !== 1 ? "s" : ""}</span>}</div></td>
                       <td style={prodTd}>{c.m ? `${c.m.nombre}${(parseFloat(p.materiaCant)||1) !== 1 ? ` × ${fmtN(p.materiaCant)}` : ""}` : "—"}</td>
                       <td style={prodTd}>{fmtN(parseFloat(p.impresiones)||1)}</td>
                       <td style={prodTd}>{$n(c.total)}</td>
-                      <td style={prodTd}>{p.precioAuto ? `${fmtN(p.margen)}%` : <span title="Precio fijo">fijo</span>}</td>
+                      <td style={prodTd}>{(() => { const g = gananciaPct(c.total, parseFloat(p.precioVenta)||0); return g === null ? "—" : <b style={{ color: g < 20 ? "#c62828" : "#2e7d32" }}>{fmtN(g)}%</b>; })()}
+                        <div style={{ fontSize:10, color:"#a09080" }}>{p.precioAuto ? "se ajusta solo" : "precio fijo"}</div></td>
                       <td style={{ ...prodTd, fontWeight:800, color:"var(--c-pri)", whiteSpace:"nowrap" }}>{$ar(p.precioVenta)}{sufCobro(p)}</td>
+                      <td style={{ ...prodTd, whiteSpace:"nowrap" }}>{parseFloat(p.precioGremio) > 0 ? <>{$ar(p.precioGremio)}{sufCobro(p)}</> : "—"}</td>
                       <td style={{ ...prodTd, whiteSpace:"nowrap" }}>
-                        <button onClick={() => setPf({ fireId:p.fireId, nombre:p.nombre||"", materiaId:p.materiaId||"", materiaCant:String(p.materiaCant ?? 1), impresiones:String(p.impresiones ?? 1), margen:String(p.margen || "") })}
+                        <button onClick={() => editarPf(p)}
                           style={{ background:"var(--c-soft)", border:"1.5px solid var(--c-pri)", color:"var(--c-pri)", padding:"4px 8px", borderRadius:6, fontSize:12, cursor:"pointer", marginRight:5 }}>✏️</button>
                         <button onClick={() => borrarProducto(p)} style={btnDel}>🗑</button>
                       </td>
@@ -11627,6 +11694,7 @@ function ClientesView({ clientes, pedidos, setView, setFormData, setEditingClien
   const [busq, setBusq]           = useState("");
   const [selected, setSelected]   = useState(clienteDestacado || null);
   const [pagoModal, setPagoModal] = useState(null);
+  const [pedidoAbierto, setPedidoAbierto] = useState(null);   // historial: qué pedido muestra su detalle
   const [montoPago, setMontoPago] = useState("");
   const [tabCli, setTabCli]       = useState("todos"); // todos | cc
 
@@ -11741,7 +11809,7 @@ function ClientesView({ clientes, pedidos, setView, setFormData, setEditingClien
             <table style={{ width:"100%", borderCollapse:"collapse", fontSize:13 }}>
               <thead>
                 <tr style={{ background:"var(--c-softer)" }}>
-                  {["Pedido","Estado","Fecha Entrega","Total","Saldo"].map(h => (
+                  {["","Pedido","Estado","Fecha Entrega","Total","Saldo"].map(h => (
                     <th key={h} style={{ padding:"10px 16px", textAlign:"left", fontSize:11, fontWeight:700, color:"#a09080", textTransform:"uppercase", letterSpacing:".6px", borderBottom:"1px solid var(--c-row2)" }}>{h}</th>
                   ))}
                 </tr>
@@ -11750,8 +11818,13 @@ function ClientesView({ clientes, pedidos, setView, setFormData, setEditingClien
                 {historial.map(p => {
                   const saldoP = parseFloat(p.precio||0) - parseFloat(p.seña||0);
                   const ec = ESTADO_COLOR[p.estado] || { bg:"#f5f5f5", text:"#616161" };
+                  const idP = p.fireId || p.id, abierto = pedidoAbierto === idP;
+                  const items = (p.items||[]).filter(it => (it.detalle||"").trim() || it.material || parseFloat(it.total));
                   return (
-                    <tr key={p.fireId||p.id} style={{ borderBottom:"1px solid var(--c-row)" }}>
+                    <Fragment key={idP}>
+                    <tr onClick={() => setPedidoAbierto(abierto ? null : idP)} title="Ver qué tenía el pedido"
+                      style={{ borderBottom: abierto ? "none" : "1px solid var(--c-row)", cursor:"pointer", background: abierto ? "var(--c-softer)" : "transparent" }}>
+                      <td style={{ padding:"11px 0 11px 16px", width:18, color:"var(--c-pri)", fontSize:12 }}>{abierto ? "▼" : "▶"}</td>
                       <td style={{ padding:"11px 16px", fontWeight:600, color:"#1a2340" }}>{p.nombre}</td>
                       <td style={{ padding:"11px 16px" }}>
                         <span style={{ background:ec.bg, color:ec.text, padding:"3px 10px", borderRadius:20, fontSize:11, fontWeight:600 }}>{p.estado}</span>
@@ -11760,6 +11833,44 @@ function ClientesView({ clientes, pedidos, setView, setFormData, setEditingClien
                       <td style={{ padding:"11px 16px", fontWeight:600 }}>{p.precio?`$${parseFloat(p.precio).toLocaleString("es-AR")}`:"—"}</td>
                       <td style={{ padding:"11px 16px", fontWeight:700, color:saldoP>0?"#c62828":"#2e7d32" }}>{p.precio?`$${saldoP.toLocaleString("es-AR")}`:"—"}</td>
                     </tr>
+                    {abierto && (
+                      <tr style={{ borderBottom:"1px solid var(--c-row)", background:"var(--c-softer)" }}>
+                        <td colSpan={6} style={{ padding:"0 16px 14px 34px" }} data-detalle-pedido>
+                          <div style={{ fontSize:12, color:"#a09080", marginBottom:8, display:"flex", gap:14, flexWrap:"wrap" }}>
+                            {p.fechaPedido && <span>📅 Encargado el {fmtFecha(p.fechaPedido)}</span>}
+                            {p.categoria && <span>🏷️ {p.categoria}</span>}
+                            {parseFloat(p.m2Total) > 0 && <span>📐 {fmtN(Math.round(parseFloat(p.m2Total) * 100) / 100)} m²</span>}
+                            {p.tomadoPor && <span>👤 Tomado por {p.tomadoPor}</span>}
+                          </div>
+                          {items.length > 0 ? (
+                            <div style={{ background:"#fff", border:"1px solid var(--c-border)", borderRadius:8, overflowX:"auto" }}>
+                              <table style={{ width:"100%", borderCollapse:"collapse", fontSize:12 }}>
+                                <thead><tr>{["Cant.","Detalle","Material","Medida","Valor unit.","Total"].map(h => (
+                                  <th key={h} style={{ padding:"6px 10px", textAlign:"left", fontSize:10, fontWeight:700, color:"#a09080", textTransform:"uppercase", borderBottom:"1px solid var(--c-row2)" }}>{h}</th>
+                                ))}</tr></thead>
+                                <tbody>
+                                  {items.map((it, i) => (
+                                    <tr key={i} style={{ borderBottom: i < items.length - 1 ? "1px solid var(--c-row)" : "none" }}>
+                                      <td style={{ padding:"6px 10px", fontWeight:700 }}>{fmtN(parseFloat(it.cant)||1)}</td>
+                                      <td style={{ padding:"6px 10px", color:"#1a2340" }}>{it.detalle || "—"}</td>
+                                      <td style={{ padding:"6px 10px", color:"#4a5568" }}>{it.material || "—"}</td>
+                                      <td style={{ padding:"6px 10px", color:"#4a5568", whiteSpace:"nowrap" }}>{parseFloat(it.ancho) && parseFloat(it.alto) ? `${fmtN(it.ancho)}×${fmtN(it.alto)} cm` : "—"}</td>
+                                      <td style={{ padding:"6px 10px", whiteSpace:"nowrap" }}>{parseFloat(it.unit) ? `$${parseFloat(it.unit).toLocaleString("es-AR")}` : "—"}</td>
+                                      <td style={{ padding:"6px 10px", fontWeight:700, whiteSpace:"nowrap" }}>{parseFloat(it.total) ? `$${parseFloat(it.total).toLocaleString("es-AR")}` : "—"}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          ) : (p.notas||"").trim() ? (
+                            <div style={{ background:"#fff", border:"1px solid var(--c-border)", borderRadius:8, padding:"10px 12px", fontSize:13, color:"#1a2340", whiteSpace:"pre-wrap" }}>{p.notas}</div>
+                          ) : (
+                            <div style={{ fontSize:13, color:"#a09080" }}>Este pedido no tiene detalle cargado.</div>
+                          )}
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                   );
                 })}
               </tbody>
