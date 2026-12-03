@@ -3222,6 +3222,39 @@ function ModalImpresora({ inicial, onClose, showToast }) {
   );
 }
 
+// ── Pago desde la caja (services, repuestos y tinta de impresoras) ──
+// Categoría de egreso para mantenimiento de máquinas: la que diga mantenimiento/reparación/service/repuesto, si no la de insumos
+function catEgresoMaquinas(cfg) {
+  const cats = (cfg.catsEgreso||[]).filter(c => !c.personal);
+  return (cats.find(c => /manten|repara|service|servic|repuest|maquin|equipo/.test(normTxt(c.nombre))) || {}).nombre || catEgresoCompras(cfg);
+}
+async function egresoMaquina({ monto, cuenta, fecha, nota }) {
+  monto = Math.round((parseFloat(monto)||0) * 100) / 100;
+  if (!(monto > 0) || !cuenta) return "";
+  const cfg = await leerCajaCfg();
+  const ref = await addDoc(collection(db, "cajaMovs"), { fecha: fecha || hoyISO(), tipo:"egreso", monto, cuenta, categoria: catEgresoMaquinas(cfg), subcategoria:"",
+    nota, origen:"impresora", creadoEn: new Date().toISOString() });
+  return ref.id;
+}
+// Caja sugerida para pagar máquinas: la última que usaste para esto, si no la de efectivo
+function cajaMaquinas(cfg) {
+  const pesos = (cfg.cuentas||[]).filter(c => c.moneda !== "USD");
+  let g = ""; try { g = localStorage.getItem("caja_cobro_maquinas") || ""; } catch(e) {}
+  return pesos.some(c => c.id === g) ? g : ((pesos.find(esCajaEfectivo) || pesos[0])?.id || "");
+}
+function PagoDesdeCaja({ cfg, pagar, setPagar, cuenta, setCuenta, monto }) {
+  return (
+    <div style={{ background: pagar ? "#fff8e1" : "var(--c-softer)", border:`1.5px solid ${pagar ? "#ffcc80" : "var(--c-border)"}`, borderRadius:10, padding:"10px 12px", display:"flex", flexDirection:"column", gap:8 }}>
+      <label style={{ display:"flex", alignItems:"center", gap:8, fontSize:13, fontWeight:700, color:"#1a2340", cursor:"pointer" }}>
+        <input type="checkbox" checked={pagar} onChange={e => setPagar(e.target.checked)} style={{ accentColor:"var(--c-pri)", width:16, height:16 }} aria-label="Descontar de la caja"/>
+        💸 Descontar de la caja{pagar && parseFloat(monto) > 0 ? ` (${$ar(monto)})` : ""}
+      </label>
+      {pagar && <SelectorCajaCobro cfg={cfg} value={cuenta} onChange={setCuenta} label="¿De qué caja sale?" compacto/>}
+      {pagar && !(parseFloat(monto) > 0) && <div style={{ fontSize:11, color:"#e65100" }}>Poné el costo para que se descuente.</div>}
+    </div>
+  );
+}
+
 function ModalTintaImpresora({ impresoras, impresoraId, marcasPrevias, onClose, showToast }) {
   const [imp, setImp] = useState(impresoraId || (impresoras.length === 1 ? impresoras[0].fireId : ""));
   const [colores, setColores] = useState([]);
@@ -3231,6 +3264,10 @@ function ModalTintaImpresora({ impresoras, impresoraId, marcasPrevias, onClose, 
   const [precio, setPrecio] = useState("");
   const [nota, setNota] = useState("");
   const [guardando, setGuardando] = useState(false);
+  const cajaCfg = useCajaCfg();
+  const [pagar, setPagar] = useState(true);
+  const [cuenta, setCuenta] = useState("");
+  const cuentaFinal = cuenta || cajaMaquinas(cajaCfg);
   const toggle = (id) => setColores(c => c.includes(id) ? c.filter(x => x !== id) : [...c, id]);
   const guardar = async () => {
     const i = impresoras.find(x => x.fireId === imp);
@@ -3238,11 +3275,16 @@ function ModalTintaImpresora({ impresoras, impresoraId, marcasPrevias, onClose, 
     if (!colores.length) { showToast("Elegí al menos un color","error"); return; }
     setGuardando(true);
     try {
+      const total = parseFloat(precio)||0;
+      const cajaMovId = pagar ? await egresoMaquina({ monto: total, cuenta: cuentaFinal, fecha,
+        nota: `Tinta ${i.nombre}${marca.trim() ? " · " + marca.trim() : ""}` }) : "";
       await addDoc(collection(db,"tintasInkjet"), {
         impresoraId:i.fireId, impresoraNombre:i.nombre, colores, color:colores[0], marca:marca.trim(),
-        cantidad:parseFloat(cantidad)||1, precio:parseFloat(precio)||0, fecha, nota:nota.trim(), cargadoEn:new Date().toISOString(),
+        cantidad:parseFloat(cantidad)||1, precio:total, fecha, nota:nota.trim(), cargadoEn:new Date().toISOString(),
+        cajaMovId, cajaCuenta: cajaMovId ? cuentaFinal : "",
       });
-      showToast(`Tinta cargada a ${i.nombre} ✅`);
+      if (cajaMovId) recordarCaja("maquinas", cuentaFinal);
+      showToast(`Tinta cargada a ${i.nombre} ✅${cajaMovId ? ` · ${$ar(total)} descontado de ${nombreCajaCfg(cajaCfg, cuentaFinal)}` : ""}`);
       onClose();
     } catch(e) { console.error(e); showToast("Error al guardar","error"); setGuardando(false); }
   };
@@ -3268,9 +3310,10 @@ function ModalTintaImpresora({ impresoras, impresoraId, marcasPrevias, onClose, 
       <div style={{ display:"grid", gridTemplateColumns:"1.3fr 1fr 1fr", gap:12 }}>
         <div><label style={prodLbl}>Fecha</label><input type="date" value={fecha} onChange={e=>setFecha(e.target.value)} style={prodInp}/></div>
         <div><label style={prodLbl}>Cantidad</label><input type="number" value={cantidad} onChange={e=>setCantidad(e.target.value)} placeholder="1" style={prodInp}/></div>
-        <div><label style={prodLbl}>Precio ($)</label><input type="number" value={precio} onChange={e=>setPrecio(e.target.value)} placeholder="0" style={prodInp}/></div>
+        <div><label style={prodLbl}>Precio total ($)</label><input type="number" value={precio} onChange={e=>setPrecio(e.target.value)} placeholder="0" style={prodInp} aria-label="Precio"/></div>
       </div>
       <div><label style={prodLbl}>Nota (opcional)</label><input value={nota} onChange={e=>setNota(e.target.value)} placeholder="Ej: comprada en Mercado Libre" style={prodInp}/></div>
+      <PagoDesdeCaja cfg={cajaCfg} pagar={pagar} setPagar={setPagar} cuenta={cuentaFinal} setCuenta={setCuenta} monto={precio}/>
     </ProdModal>
   );
 }
@@ -3279,6 +3322,10 @@ function ModalServiceImpresora({ impresoras, impresoraId, onClose, showToast }) 
   const [imp, setImp] = useState(impresoraId || (impresoras.length === 1 ? impresoras[0].fireId : ""));
   const [f, setF] = useState({ tipo:"service", descripcion:"", tecnico:"", fecha:hoyLocal(), precio:"", nota:"" });
   const [guardando, setGuardando] = useState(false);
+  const cajaCfg = useCajaCfg();
+  const [pagar, setPagar] = useState(true);
+  const [cuenta, setCuenta] = useState("");
+  const cuentaFinal = cuenta || cajaMaquinas(cajaCfg);
   const set = (k, v) => setF(x => ({ ...x, [k]:v }));
   const guardar = async () => {
     const i = impresoras.find(x => x.fireId === imp);
@@ -3286,11 +3333,17 @@ function ModalServiceImpresora({ impresoras, impresoraId, onClose, showToast }) 
     if (!f.descripcion.trim()) { showToast("Contá qué se le hizo","error"); return; }
     setGuardando(true);
     try {
+      const total = parseFloat(f.precio)||0;
+      const tipoTxt = (TIPOS_SERVICE.find(t => t.id === f.tipo)?.label || "Service").replace(/^\S+\s/, "");
+      const cajaMovId = pagar ? await egresoMaquina({ monto: total, cuenta: cuentaFinal, fecha: f.fecha,
+        nota: `${tipoTxt} ${i.nombre} · ${f.descripcion.trim()}${f.tecnico.trim() ? " (" + f.tecnico.trim() + ")" : ""}` }) : "";
       await addDoc(collection(db,"impresoraServices"), {
         impresoraId:i.fireId, impresoraNombre:i.nombre, tipo:f.tipo, descripcion:f.descripcion.trim(), tecnico:f.tecnico.trim(),
-        precio:parseFloat(f.precio)||0, fecha:f.fecha, nota:f.nota.trim(), cargadoEn:new Date().toISOString(),
+        precio:total, fecha:f.fecha, nota:f.nota.trim(), cargadoEn:new Date().toISOString(),
+        cajaMovId, cajaCuenta: cajaMovId ? cuentaFinal : "",
       });
-      showToast(`Registrado en ${i.nombre} ✅`);
+      if (cajaMovId) recordarCaja("maquinas", cuentaFinal);
+      showToast(`Registrado en ${i.nombre} ✅${cajaMovId ? ` · ${$ar(total)} descontado de ${nombreCajaCfg(cajaCfg, cuentaFinal)}` : ""}`);
       onClose();
     } catch(e) { console.error(e); showToast("Error al guardar","error"); setGuardando(false); }
   };
@@ -3312,9 +3365,10 @@ function ModalServiceImpresora({ impresoras, impresoraId, onClose, showToast }) 
         <div><label style={prodLbl}>Fecha</label><input type="date" value={f.fecha} onChange={e=>set("fecha",e.target.value)} style={prodInp}/></div>
       </div>
       <div style={{ display:"grid", gridTemplateColumns:"1fr 2fr", gap:12 }}>
-        <div><label style={prodLbl}>Costo ($)</label><input type="number" value={f.precio} onChange={e=>set("precio",e.target.value)} placeholder="0" style={prodInp}/></div>
+        <div><label style={prodLbl}>Costo ($)</label><input type="number" value={f.precio} onChange={e=>set("precio",e.target.value)} placeholder="0" style={prodInp} aria-label="Costo"/></div>
         <div><label style={prodLbl}>Nota (opcional)</label><input value={f.nota} onChange={e=>set("nota",e.target.value)} style={prodInp}/></div>
       </div>
+      <PagoDesdeCaja cfg={cajaCfg} pagar={pagar} setPagar={setPagar} cuenta={cuentaFinal} setCuenta={setCuenta} monto={f.precio}/>
     </ProdModal>
   );
 }
@@ -3601,6 +3655,7 @@ function ImpresorasView({ showToast }) {
   const [modalTinta, setModalTinta] = useState(null);   // { impresoraId }
   const [modalServ, setModalServ] = useState(null);     // { impresoraId }
   const [seccion, setSeccion] = useState("registro");    // registro | costos
+  const cajaCfgImp = useCajaCfg();
   useEffect(() => setSeccion("registro"), [abierta]);
   const pestañas = (izq) => (
     <div style={{ display:"flex", gap:8, marginBottom:16, flexWrap:"wrap" }}>
@@ -3639,8 +3694,14 @@ function ImpresorasView({ showToast }) {
     await deleteDoc(doc(db,"impresoras",i.fireId));
     setAbierta(null); showToast("Impresora borrada","error");
   };
-  const delTinta = async (r) => { if (!window.confirm("¿Eliminar esta carga de tinta?")) return; await deleteDoc(doc(db,"tintasInkjet",r.fireId)); showToast("Eliminado","error"); };
-  const delServ  = async (r) => { if (!window.confirm("¿Eliminar este registro?")) return; await deleteDoc(doc(db,"impresoraServices",r.fireId)); showToast("Eliminado","error"); };
+  // Si se pagó desde la caja, al borrar el registro también se borra el egreso (la plata vuelve a la caja)
+  const borrarConCaja = async (col, r, pregunta) => {
+    if (!window.confirm(r.cajaMovId ? `${pregunta}\n\nTambién se borra el egreso de ${$ar(r.precio)} de la caja.` : pregunta)) return;
+    if (r.cajaMovId) await deleteDoc(doc(db, "cajaMovs", r.cajaMovId)).catch(() => {});
+    await deleteDoc(doc(db, col, r.fireId)); showToast("Eliminado","error");
+  };
+  const delTinta = (r) => borrarConCaja("tintasInkjet", r, "¿Eliminar esta carga de tinta?");
+  const delServ  = (r) => borrarConCaja("impresoraServices", r, "¿Eliminar este registro?");
 
   const modales = (
     <>
@@ -3719,7 +3780,9 @@ function ImpresorasView({ showToast }) {
                       <td style={prodTd}>{r._k === "tinta" ? <ChipsColores t={r}/> : <span style={{ background:"#eceff1", color:"#37474f", padding:"3px 10px", borderRadius:20, fontSize:12, fontWeight:700, whiteSpace:"nowrap" }}>{(TIPOS_SERVICE.find(x => x.id === r.tipo) || TIPOS_SERVICE[0]).label}</span>}</td>
                       <td style={{ ...prodTd, fontWeight:600, color:"#1a2340" }}>{r._k === "tinta" ? (r.marca || "💧 Tinta") : r.descripcion}{r._k === "serv" && r.tecnico && <div style={{ fontSize:11, color:"#a09080", fontWeight:400 }}>{r.tecnico}</div>}</td>
                       <td style={prodTd}>{r._k === "tinta" ? `${r.cantidad||1} u.` : "—"}</td>
-                      <td style={{ ...prodTd, fontWeight:700, color:"var(--c-pri)" }}>{r.precio ? $ar(r.precio) : "—"}</td>
+                      <td style={{ ...prodTd, fontWeight:700, color:"var(--c-pri)", whiteSpace:"nowrap" }}>{r.precio ? $ar(r.precio) : "—"}
+                        {r.cajaMovId && <div style={{ fontSize:10, fontWeight:600, color:"#e65100" }} title="Se descontó de la caja">💸 {nombreCajaCfg(cajaCfgImp, r.cajaCuenta)}</div>}
+                        {r.origen === "compra" && <div style={{ fontSize:10, fontWeight:600, color:"#a09080" }}>🧾 de Compras</div>}</td>
                       <td style={{ ...prodTd, color:"#a09080", fontStyle:"italic" }}>{r.nota || "—"}</td>
                       <td style={prodTd}><button onClick={() => r._k === "tinta" ? delTinta(r) : delServ(r)} style={btnDel}>🗑</button></td>
                     </tr>
@@ -9016,7 +9079,10 @@ function NuevaVentaView({ setView, showToast, clientes, empresa, configCargada }
             tipo: "cargo",
             monto: total,
             fecha: new Date().toISOString().split("T")[0],
-            descripcion: `Venta X-${String(numero).padStart(5,"0")}`
+            descripcion: `Venta X-${String(numero).padStart(5,"0")}`,
+            ventaId: refVenta.id,
+            items: items.map(it => ({ nombre: it.nombre || "", cantidad: it.cantidad, precio: it.precio })),
+            creadoEn: new Date().toISOString(),
           });
         }
       }
@@ -11688,7 +11754,211 @@ function NotasCliente({ cl, showToast }) {
   );
 }
 
-function ClientesView({ clientes, pedidos, setView, setFormData, setEditingClienteId, showToast, clienteDestacado, setClienteDestacado }) {
+// ── Cuenta corriente del cliente: movimientos con el detalle de cada pedido / venta, y resumen para imprimir ──
+const escHTML = (t) => String(t ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+const $cc = (n) => `$${(Math.round((parseFloat(n)||0) * 100) / 100).toLocaleString("es-AR")}`;
+// Arma la lista de movimientos (cargos y pagos) con su detalle y el saldo acumulado
+function armarMovimientosCC(cl, movs, pedidos, ventas) {
+  const lista = movs.filter(m => m.clienteId === cl.fireId && (m.tipo === "cargo" || m.tipo === "pago"))
+    .map(m => {
+      let detalle = [], extra = null;
+      const ped = m.pedidoId && pedidos.find(p => p.fireId === m.pedidoId);
+      const nroVenta = (m.descripcion||"").match(/Venta X-0*(\d+)/)?.[1];
+      const venta = (m.ventaId && ventas.find(v => v.fireId === m.ventaId)) || (nroVenta && ventas.find(v => String(v.numero) === nroVenta && (!v.clienteId || v.clienteId === cl.fireId)));
+      if (ped) {
+        const items = (ped.items||[]).filter(it => (it.detalle||"").trim() || it.material || parseFloat(it.total));
+        detalle = items.length
+          ? items.map(it => ({ cant: parseFloat(it.cant)||1, total: parseFloat(it.total)||0,
+              texto: [(it.detalle||"").trim(), it.material, parseFloat(it.ancho) && parseFloat(it.alto) ? `${fmtN(it.ancho)}×${fmtN(it.alto)} cm` : ""].filter(Boolean).join(" — ") }))
+          : (ped.notas||"").split("\n").map(l => l.trim()).filter(Boolean).map(l => ({ cant:null, texto:l, total:0 }));
+        const tot = parseFloat(ped.precio)||0, señ = parseFloat(ped.seña)||0;
+        if (tot && (señ || Math.abs(tot - (parseFloat(m.monto)||0)) > 0.5)) extra = `Total del pedido ${$cc(tot)}${señ ? ` · seña ${$cc(señ)}` : ""}${Math.abs(tot - señ - (parseFloat(m.monto)||0)) > 0.5 ? ` · pagado al entregar ${$cc(tot - señ - (parseFloat(m.monto)||0))}` : ""}`;
+      } else if (venta) {
+        detalle = (venta.items||[]).map(it => ({ cant: parseFloat(it.cantidad)||1, texto: it.nombre || "", total: (parseFloat(it.cantidad)||1) * (parseFloat(it.precio)||0) }));
+      } else if (m.items?.length) {
+        detalle = m.items.map(it => ({ cant: parseFloat(it.cantidad)||1, texto: it.nombre || "", total: (parseFloat(it.cantidad)||1) * (parseFloat(it.precio)||0) }));
+      }
+      return { ...m, monto: parseFloat(m.monto)||0, detalle, extra, fechaPedido: ped?.fechaPedido };
+    })
+    .sort((a, b) => (a.fecha||"").localeCompare(b.fecha||"") || (a.creadoEn||"").localeCompare(b.creadoEn||"") || (a.tipo === "cargo" ? -1 : 1));
+  const neto = lista.reduce((s, m) => s + (m.tipo === "cargo" ? m.monto : -m.monto), 0);
+  const saldoActual = parseFloat(cl.saldoCuenta)||0;
+  const inicial = Math.round((saldoActual - neto) * 100) / 100;   // lo que no tiene movimiento cargado (saldos viejos)
+  let s = inicial;
+  lista.forEach(m => { s += m.tipo === "cargo" ? m.monto : -m.monto; m.saldo = Math.round(s * 100) / 100; });
+  return { lista, inicial, saldoActual };
+}
+// Recorta desde la última vez que la cuenta quedó en $0 (lo que está pendiente)
+function recortarPendiente({ lista, inicial }) {
+  let corte = -1;
+  lista.forEach((m, i) => { if (m.saldo <= 0.5) corte = i; });
+  if (corte < 0) return { lista, anterior: inicial };
+  return { lista: lista.slice(corte + 1), anterior: lista[corte].saldo };
+}
+
+function imprimirResumenCC({ cl, lista, anterior, saldoActual, empresa, periodo }) {
+  const nombreCl = `${cl.nombre||""} ${cl.apellido||""}`.trim();
+  const hoy = new Date().toLocaleDateString("es-AR");
+  const filas = lista.map(m => `
+    <tr class="mov">
+      <td class="f">${escHTML(fmtFecha(m.fecha))}</td>
+      <td>
+        <div class="concepto">${m.tipo === "pago" ? "💵 " : ""}${escHTML(m.descripcion || (m.tipo === "pago" ? "Pago" : "Cargo"))}</div>
+        ${m.detalle.length ? `<table class="det">${m.detalle.map(d => `<tr><td class="dc">${d.cant !== null ? escHTML(fmtN(d.cant)) + " ×" : "•"}</td><td>${escHTML(d.texto)}</td><td class="dt">${d.total ? $cc(d.total) : ""}</td></tr>`).join("")}</table>` : ""}
+        ${m.extra ? `<div class="extra">${escHTML(m.extra)}</div>` : ""}
+      </td>
+      <td class="n">${m.tipo === "cargo" ? $cc(m.monto) : ""}</td>
+      <td class="n pago">${m.tipo === "pago" ? $cc(m.monto) : ""}</td>
+      <td class="n b">${$cc(m.saldo)}</td>
+    </tr>`).join("");
+  const html = `<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"/>
+<title>Resumen de cuenta · ${escHTML(nombreCl)}</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&display=swap');
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:'DM Sans',sans-serif;background:#fff;color:#1a2340;padding:16mm;font-size:12px}
+  .hdr{display:flex;justify-content:space-between;align-items:flex-start;padding-bottom:12px;border-bottom:3px solid ${THEME.pri};margin-bottom:16px;gap:20px}
+  .brand{font-size:22px;font-weight:800;color:${THEME.pri}}
+  .brand-sub{font-size:11px;color:#a09080;margin-top:3px;line-height:1.6}
+  .tit{font-size:18px;font-weight:800;color:${THEME.pri};text-align:right}
+  .sub{font-size:11px;color:#a09080;text-align:right;margin-top:3px}
+  .info{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:16px}
+  .ibox{background:${THEME.softer};border-radius:7px;padding:9px 12px;border-left:3px solid ${THEME.pri}}
+  .ilbl{font-size:10px;font-weight:600;color:#a09080;text-transform:uppercase;letter-spacing:.7px;margin-bottom:3px}
+  .ival{font-size:13px;font-weight:700}
+  table.main{width:100%;border-collapse:collapse;margin-bottom:14px}
+  table.main>thead th{background:${THEME.tint};padding:8px 9px;text-align:left;font-size:10px;font-weight:700;color:${THEME.priDk};text-transform:uppercase;letter-spacing:.5px}
+  table.main>thead th.n{text-align:right}
+  tr.mov>td{padding:8px 9px;border-bottom:1px solid #eee;vertical-align:top}
+  td.f{white-space:nowrap;color:#4a5568}
+  td.n{text-align:right;white-space:nowrap}
+  td.b{font-weight:800}
+  td.pago{color:#2e7d32;font-weight:700}
+  .concepto{font-weight:700}
+  table.det{width:100%;border-collapse:collapse;margin-top:4px;font-size:11px;color:#4a5568}
+  table.det td{padding:2px 0;border:none}
+  table.det td.dc{width:44px;white-space:nowrap;color:#a09080}
+  table.det td.dt{text-align:right;white-space:nowrap;width:80px}
+  .extra{font-size:10px;color:#a09080;margin-top:3px}
+  tr.ant>td{padding:8px 9px;border-bottom:1px solid #eee;color:#4a5568;font-style:italic}
+  .total{background:${THEME.tint};border-radius:8px;padding:12px 16px;display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;page-break-inside:avoid}
+  .total-lbl{font-size:13px;font-weight:700;color:${THEME.priDk};text-transform:uppercase;letter-spacing:.7px}
+  .total-val{font-size:26px;font-weight:800;color:${saldoActual > 0 ? "#c62828" : "#2e7d32"}}
+  .foot{border-top:1.5px solid #f0e8e0;padding-top:10px;font-size:10px;color:#c0b0a0;text-align:center}
+  tr{page-break-inside:avoid}
+  @media print{body{padding:10mm 12mm}}
+</style></head><body>
+<div class="hdr">
+  <div>
+    ${empresa?.logo ? `<img src="${empresa.logo}" style="height:50px;object-fit:contain;margin-bottom:6px;display:block"/>` : ""}
+    <div class="brand">${escHTML(empresa?.nombre || "")}</div>
+    <div class="brand-sub">
+      ${empresa?.cuit ? `CUIT: ${escHTML(empresa.cuit)}<br/>` : ""}
+      ${empresa?.direccion ? `${escHTML(empresa.direccion)}<br/>` : ""}
+      ${empresa?.telefono ? `Tel: ${escHTML(empresa.telefono)}` : ""}
+    </div>
+  </div>
+  <div>
+    <div class="tit">Resumen de cuenta corriente</div>
+    <div class="sub">Emitido el ${hoy}</div>
+    <div class="sub">${periodo === "todo" ? "Todos los movimientos" : "Movimientos pendientes"}</div>
+  </div>
+</div>
+<div class="info">
+  <div class="ibox"><div class="ilbl">Cliente</div><div class="ival">${escHTML(nombreCl)}${cl.empresa ? ` · ${escHTML(cl.empresa)}` : ""}</div></div>
+  <div class="ibox"><div class="ilbl">Contacto</div><div class="ival">${escHTML([cl.telefono, cl.mail].filter(Boolean).join(" · ") || "—")}</div></div>
+</div>
+<table class="main">
+  <thead><tr><th>Fecha</th><th>Concepto y detalle</th><th class="n">Debe</th><th class="n">Pagos</th><th class="n">Saldo</th></tr></thead>
+  <tbody>
+    ${Math.abs(anterior) > 0.5 ? `<tr class="ant"><td></td><td>Saldo anterior</td><td></td><td></td><td class="n b">${$cc(anterior)}</td></tr>` : ""}
+    ${filas || `<tr class="ant"><td></td><td>Sin movimientos en el período</td><td></td><td></td><td></td></tr>`}
+  </tbody>
+</table>
+<div class="total">
+  <div class="total-lbl">${saldoActual > 0 ? "Saldo a pagar" : saldoActual < 0 ? "Saldo a favor" : "Cuenta al día"}</div>
+  <div class="total-val">${$cc(Math.abs(saldoActual))}</div>
+</div>
+<div class="foot">Documento no válido como factura${empresa?.nombre ? ` · ${escHTML(empresa.nombre)}` : ""}</div>
+<script>window.onload = () => setTimeout(() => window.print(), 400);</script>
+</body></html>`;
+  const win = window.open("", "_blank", "width=900,height=760");
+  if (!win) { alert("Habilitá los popups para imprimir."); return; }
+  win.document.write(html);
+  win.document.close();
+}
+
+function CuentaCorrienteCliente({ cl, pedidos, empresa }) {
+  const [movs, setMovs] = useState([]);
+  const [ventas, setVentas] = useState([]);
+  const [periodo, setPeriodo] = useState("pendiente");   // pendiente | todo
+  useEffect(() => onSnapshot(query(collection(db, "movimientosCuenta"), where("clienteId", "==", cl.fireId)), s => setMovs(s.docs.map(d => ({ ...d.data(), fireId:d.id }))), () => {}), [cl.fireId]);
+  useEffect(() => onSnapshot(query(collection(db, "ventas"), where("clienteId", "==", cl.fireId)), s => setVentas(s.docs.map(d => ({ ...d.data(), fireId:d.id }))), () => {}), [cl.fireId]);
+  const todo = armarMovimientosCC(cl, movs, pedidos, ventas);
+  const { lista, anterior } = periodo === "todo" ? { lista: todo.lista, anterior: todo.inicial } : recortarPendiente(todo);
+  const th = { padding:"9px 14px", textAlign:"left", fontSize:11, fontWeight:700, color:"#a09080", textTransform:"uppercase", letterSpacing:".6px", borderBottom:"1px solid var(--c-row2)" };
+  const td = { padding:"10px 14px", verticalAlign:"top" };
+  return (
+    <div style={{ background:"#fff", borderRadius:14, boxShadow:"0 2px 14px rgba(var(--c-pri-rgb),.07)", overflow:"hidden", marginBottom:20 }}>
+      <div style={{ padding:"14px 20px", borderBottom:"1px solid var(--c-row2)", display:"flex", justifyContent:"space-between", alignItems:"center", gap:10, flexWrap:"wrap" }}>
+        <div style={{ fontFamily:"'DM Sans',sans-serif", fontSize:18, fontWeight:700, color:"#1a2340" }}>📒 Movimientos de cuenta corriente</div>
+        <div style={{ display:"flex", gap:8, alignItems:"center", flexWrap:"wrap" }}>
+          <select value={periodo} onChange={e => setPeriodo(e.target.value)} aria-label="Período"
+            style={{ padding:"7px 10px", borderRadius:8, border:"1.5px solid var(--c-border)", fontSize:13, background:"#fff", cursor:"pointer" }}>
+            <option value="pendiente">Pendiente (desde que quedó en $0)</option>
+            <option value="todo">Todo el historial</option>
+          </select>
+          <button onClick={() => imprimirResumenCC({ cl, lista, anterior, saldoActual: todo.saldoActual, empresa, periodo })}
+            style={{ background:"var(--c-pri)", color:"#fff", border:"none", padding:"8px 16px", borderRadius:8, fontSize:13, fontWeight:700, cursor:"pointer" }}>🖨️ Imprimir resumen</button>
+        </div>
+      </div>
+      {lista.length === 0 && !(Math.abs(anterior) > 0.5) ? (
+        <div style={{ padding:28, textAlign:"center", color:"#a09080", fontSize:14 }}>{periodo === "todo" ? "Sin movimientos en cuenta corriente" : "No hay nada pendiente"}</div>
+      ) : (
+        <div style={{ overflowX:"auto" }}>
+          <table style={{ width:"100%", borderCollapse:"collapse", fontSize:13 }} data-movs-cc>
+            <thead><tr style={{ background:"var(--c-softer)" }}>
+              {["Fecha","Concepto","Debe","Pagos","Saldo"].map((h, i) => <th key={h} style={{ ...th, textAlign: i >= 2 ? "right" : "left" }}>{h}</th>)}
+            </tr></thead>
+            <tbody>
+              {Math.abs(anterior) > 0.5 && (
+                <tr style={{ borderBottom:"1px solid var(--c-row)" }}>
+                  <td style={td}/><td style={{ ...td, fontStyle:"italic", color:"#a09080" }}>Saldo anterior</td><td style={td}/><td style={td}/>
+                  <td style={{ ...td, textAlign:"right", fontWeight:700 }}>{$cc(anterior)}</td>
+                </tr>
+              )}
+              {lista.map(m => (
+                <tr key={m.fireId} style={{ borderBottom:"1px solid var(--c-row)" }}>
+                  <td style={{ ...td, whiteSpace:"nowrap", color:"#4a5568" }}>{fmtFecha(m.fecha)}</td>
+                  <td style={td}>
+                    <div style={{ fontWeight:700, color: m.tipo === "pago" ? "#2e7d32" : "#1a2340" }}>{m.tipo === "pago" ? "💵 " : ""}{m.descripcion || (m.tipo === "pago" ? "Pago" : "Cargo")}</div>
+                    {m.detalle.length > 0 && (
+                      <div style={{ marginTop:4, display:"flex", flexDirection:"column", gap:2 }}>
+                        {m.detalle.map((d, i) => (
+                          <div key={i} style={{ fontSize:12, color:"#4a5568", display:"flex", gap:8 }}>
+                            <span style={{ color:"#a09080", minWidth:34 }}>{d.cant !== null ? `${fmtN(d.cant)} ×` : "•"}</span>
+                            <span style={{ flex:1 }}>{d.texto}</span>
+                            {d.total ? <span style={{ whiteSpace:"nowrap" }}>{$cc(d.total)}</span> : null}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {m.extra && <div style={{ fontSize:11, color:"#a09080", marginTop:3 }}>{m.extra}</div>}
+                  </td>
+                  <td style={{ ...td, textAlign:"right", whiteSpace:"nowrap", fontWeight:600 }}>{m.tipo === "cargo" ? $cc(m.monto) : ""}</td>
+                  <td style={{ ...td, textAlign:"right", whiteSpace:"nowrap", fontWeight:700, color:"#2e7d32" }}>{m.tipo === "pago" ? $cc(m.monto) : ""}</td>
+                  <td style={{ ...td, textAlign:"right", whiteSpace:"nowrap", fontWeight:800, color: m.saldo > 0 ? "#c62828" : "#2e7d32" }}>{$cc(m.saldo)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ClientesView({ clientes, pedidos, setView, setFormData, setEditingClienteId, showToast, clienteDestacado, setClienteDestacado, empresa }) {
   const cajaCfg = useCajaCfg();
   const [cuentaPago, setCuentaPago] = useState("");
   const [busq, setBusq]           = useState("");
@@ -11736,7 +12006,8 @@ function ClientesView({ clientes, pedidos, setView, setFormData, setEditingClien
       tipo: "pago",
       monto,
       fecha: new Date().toISOString().split("T")[0],
-      descripcion: "Pago en cuenta corriente"
+      descripcion: "Pago en cuenta corriente",
+      creadoEn: new Date().toISOString(),
     });
     const cuenta = cuentaPago || cajaSugerida(cajaCfg, "ctacte");
     try {
@@ -11792,6 +12063,9 @@ function ClientesView({ clientes, pedidos, setView, setFormData, setEditingClien
             )}
           </div>
         </div>
+
+        {/* Movimientos de cuenta corriente (con el detalle de cada pedido / venta) */}
+        <CuentaCorrienteCliente cl={cl} pedidos={pedidos} empresa={empresa}/>
 
         {/* Notas del cliente */}
         <NotasCliente cl={cl} showToast={showToast} />
@@ -15497,7 +15771,7 @@ export default function App() {
         await updateDoc(doc(db, "clientes", pedido.clienteId), { saldoCuenta: nuevoSaldo });
         await addDoc(collection(db, "movimientosCuenta"), {
           clienteId: pedido.clienteId, tipo:"cargo", monto: resto, fecha: hoyISO(),
-          descripcion: `Saldo pedido ${pedido.nroOT ? fmtOT(pedido.nroOT) + " · " : ""}${pedido.nombre||""}`, pedidoId: pedido.fireId,
+          descripcion: `Saldo pedido ${pedido.nroOT ? fmtOT(pedido.nroOT) + " · " : ""}${pedido.nombre||""}`, pedidoId: pedido.fireId, creadoEn: new Date().toISOString(),
         });
       }
     }
@@ -16492,6 +16766,7 @@ export default function App() {
             showToast={showToast}
             clienteDestacado={clienteDestacado}
             setClienteDestacado={setClienteDestacado}
+            empresa={empresa}
           />
         )}
 
