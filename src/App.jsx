@@ -15479,6 +15479,8 @@ export default function App() {
   const [configCargada, setConfigCargada] = useState(false);
   const [vistaLista, setVistaLista]       = useState("categorias");
   const [diaSel, setDiaSel]               = useState(() => hoyISO());   // vista "Día": fecha de entrega elegida
+  const [ocultarListosDia, setOcultarListosDia] = useState(() => { try { return localStorage.getItem("dia_ocultar_listos") === "1"; } catch(e) { return false; } });
+  const cambiarOcultarListos = (v) => { setOcultarListosDia(v); try { localStorage.setItem("dia_ocultar_listos", v ? "1" : "0"); } catch(e) {} };
   const [showStats, setShowStats]         = useState(true);
   const [clientes, setClientes]           = useState([]);
   const [clienteSearch, setClienteSearch] = useState("");
@@ -15590,11 +15592,12 @@ export default function App() {
     if (vistaLista === "dia") {
       // Vista Día: todo lo que se entrega ese día (incluye los Listos)
       if ((p.fechaEntrega||"") !== diaSel) return false;
+      if (ocultarListosDia && p.estado === "Listo") return false;
     } else if (p.estado === "Listo") return false;     // van a Pedidos Listos
     return coincideBusqueda(p, busqueda)
       && (filtroEstado    === "Todos"  || p.estado    === filtroEstado)
       && (filtroCategoria === "Todas"  || p.categoria === filtroCategoria);
-  }), [pedidos, busqueda, filtroEstado, filtroCategoria, vistaLista, diaSel]);
+  }), [pedidos, busqueda, filtroEstado, filtroCategoria, vistaLista, diaSel, ocultarListosDia]);
 
   const grouped = useMemo(() => {
     const g = {};
@@ -16452,7 +16455,14 @@ export default function App() {
                     style={{ padding:"8px 12px", borderRadius:8, border:"1.5px solid var(--c-border)", fontSize:14, fontFamily:"'DM Sans',sans-serif" }}/>
                   <button onClick={() => setDiaSel(d => moverDia(d, 1))} style={flecha} title="Día siguiente" aria-label="Día siguiente">▶</button>
                   <div style={{ fontWeight:800, fontSize:17, color:"#1a2340", marginLeft:4 }}>{fechaConDia(diaSel)}</div>
-                  <div style={{ display:"flex", gap:6, marginLeft:"auto", flexWrap:"wrap" }}>
+                  <div style={{ display:"flex", gap:6, marginLeft:"auto", flexWrap:"wrap", alignItems:"center" }}>
+                    {(() => { const nL = pedidos.filter(p => p.estado === "Listo" && p.fechaEntrega === diaSel).length; return (
+                      <label style={{ display:"flex", alignItems:"center", gap:6, fontSize:13, fontWeight:700, cursor:"pointer", marginRight:6, padding:"6px 12px", borderRadius:20,
+                        background: ocultarListosDia ? "#e8f7ec" : "#fff", border:`1.5px solid ${ocultarListosDia ? "#81c995" : "var(--c-border)"}`, color: ocultarListosDia ? "#1b5e20" : "#4a5568" }}>
+                        <input type="checkbox" checked={ocultarListosDia} onChange={e => cambiarOcultarListos(e.target.checked)} style={{ accentColor:"#2e7d32" }} aria-label="Ocultar listos"/>
+                        Ocultar listos{nL > 0 ? ` (${nL})` : ""}
+                      </label>
+                    ); })()}
                     {chip(moverDia(hoy, -1), "Ayer")}{chip(hoy, "Hoy")}{chip(moverDia(hoy, 1), "Mañana")}
                   </div>
                 </div>
