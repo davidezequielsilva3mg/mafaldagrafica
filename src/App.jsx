@@ -15470,6 +15470,7 @@ export default function App() {
   const [empresaSaved, setEmpresaSaved]   = useState(false);
   const [configCargada, setConfigCargada] = useState(false);
   const [vistaLista, setVistaLista]       = useState("categorias");
+  const [diaSel, setDiaSel]               = useState(() => hoyISO());   // vista "Día": fecha de entrega elegida
   const [showStats, setShowStats]         = useState(true);
   const [clientes, setClientes]           = useState([]);
   const [clienteSearch, setClienteSearch] = useState("");
@@ -15577,12 +15578,15 @@ export default function App() {
   };
 
   const filtered = useMemo(() => pedidos.filter(p => {
-    if (p.estado === "Listo") return false;     // van a Pedidos Listos
     if (p.estado === "Entregado") return false; // van al Historial
+    if (vistaLista === "dia") {
+      // Vista Día: todo lo que se entrega ese día (incluye los Listos)
+      if ((p.fechaEntrega||"") !== diaSel) return false;
+    } else if (p.estado === "Listo") return false;     // van a Pedidos Listos
     return coincideBusqueda(p, busqueda)
       && (filtroEstado    === "Todos"  || p.estado    === filtroEstado)
       && (filtroCategoria === "Todas"  || p.categoria === filtroCategoria);
-  }), [pedidos, busqueda, filtroEstado, filtroCategoria]);
+  }), [pedidos, busqueda, filtroEstado, filtroCategoria, vistaLista, diaSel]);
 
   const grouped = useMemo(() => {
     const g = {};
@@ -15705,7 +15709,7 @@ export default function App() {
     return (
       <div style={{ display:"flex", gap:8, marginBottom:20, alignItems:"center", flexWrap:"wrap" }}>
         {btn("categorias", cel ? "📋 En curso" : "📋 Por Categoría", () => { setVistaLista("categorias"); setView("lista"); })}
-        {!cel && btn("kanban",     "🗂 Kanban",        () => { setVistaLista("kanban");     setView("lista"); })}
+        {btn("dia",        "📆 Día",           () => { setVistaLista("dia");        setView("lista"); })}
         {!cel && btn("calendario", "📅 Calendario",    () => setView("pedidosOnline"))}
         {btn("listos",     "✅ Listos",        () => setView("listos"),
           nListos > 0 && <span style={{ background: activo==="listos"?"rgba(255,255,255,.3)":"var(--c-tint)", color: activo==="listos"?"#fff":"var(--c-pri)", borderRadius:20, padding:"0 8px", fontSize:12, fontWeight:700 }}>{nListos}</span>)}
@@ -16424,8 +16428,31 @@ export default function App() {
           <div>
             {renderSelectorVistas()}
 
-            {/* Filtros — solo en vista categorías */}
-            {vistaLista === "categorias" && (
+            {/* Vista Día: elegir la fecha de entrega */}
+            {vistaLista === "dia" && (() => {
+              const hoy = hoyISO();
+              const chip = (f, label) => (
+                <button key={label} onClick={() => setDiaSel(f)}
+                  style={{ padding:"7px 14px", borderRadius:20, fontSize:13, fontWeight:700, cursor:"pointer", border:`1.5px solid ${diaSel===f ? "var(--c-pri)" : "var(--c-border)"}`,
+                    background: diaSel===f ? "var(--c-tint)" : "#fff", color: diaSel===f ? "var(--c-pri)" : "#4a5568" }}>{label}</button>
+              );
+              const flecha = { background:"#fff", border:"1.5px solid var(--c-border)", borderRadius:8, width:38, height:38, fontSize:16, cursor:"pointer", color:"#4a5568" };
+              return (
+                <div className="card" style={{ padding:"14px 20px", marginBottom:16, display:"flex", gap:10, flexWrap:"wrap", alignItems:"center" }} data-dia-bar>
+                  <button onClick={() => setDiaSel(d => moverDia(d, -1))} style={flecha} title="Día anterior" aria-label="Día anterior">◀</button>
+                  <input type="date" value={diaSel} onChange={e => e.target.value && setDiaSel(e.target.value)} aria-label="Día"
+                    style={{ padding:"8px 12px", borderRadius:8, border:"1.5px solid var(--c-border)", fontSize:14, fontFamily:"'DM Sans',sans-serif" }}/>
+                  <button onClick={() => setDiaSel(d => moverDia(d, 1))} style={flecha} title="Día siguiente" aria-label="Día siguiente">▶</button>
+                  <div style={{ fontWeight:800, fontSize:17, color:"#1a2340", marginLeft:4 }}>{fechaConDia(diaSel)}</div>
+                  <div style={{ display:"flex", gap:6, marginLeft:"auto", flexWrap:"wrap" }}>
+                    {chip(moverDia(hoy, -1), "Ayer")}{chip(hoy, "Hoy")}{chip(moverDia(hoy, 1), "Mañana")}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Filtros — vista categorías y vista día */}
+            {(vistaLista === "categorias" || vistaLista === "dia") && (
               <div className="card" style={{ padding:"16px 20px", marginBottom:20, display:"flex", gap:12, flexWrap:"wrap", alignItems:"center" }}>
                 <div style={{ position:"relative", flex:"1 1 220px" }}>
                   <span style={{ position:"absolute", left:11, top:"50%", transform:"translateY(-50%)", fontSize:15 }}>🔍</span>
@@ -16447,13 +16474,13 @@ export default function App() {
               </div>
             )}
 
-            {/* Vista: Categorías */}
-            {vistaLista === "categorias" && (
+            {/* Vista: Categorías (y Día: la misma vista, solo con lo que se entrega ese día) */}
+            {(vistaLista === "categorias" || vistaLista === "dia") && (
               !Object.keys(grouped).length ? (
                 <div className="card" style={{ padding:"52px 24px", textAlign:"center" }}>
                   <div style={{ fontSize:40, marginBottom:14 }}>📭</div>
-                  <div style={{ fontWeight:700, fontSize:18, fontFamily:"'DM Sans',sans-serif", marginBottom:6 }}>Sin pedidos</div>
-                  <div style={{ color:"#a09080", fontSize:14 }}>Cargá un nuevo pedido con el botón de arriba</div>
+                  <div style={{ fontWeight:700, fontSize:18, fontFamily:"'DM Sans',sans-serif", marginBottom:6 }}>{vistaLista === "dia" ? "Nada para entregar este día" : "Sin pedidos"}</div>
+                  <div style={{ color:"#a09080", fontSize:14 }}>{vistaLista === "dia" ? "Probá con otro día con las flechas o el calendario" : "Cargá un nuevo pedido con el botón de arriba"}</div>
                 </div>
               ) : Object.entries(grouped).map(([cat, items]) => {
                 const cc  = CATEGORIA_COLOR[cat];
@@ -16469,7 +16496,9 @@ export default function App() {
                         <span style={{ background:cc.accent, color:"#fff", borderRadius:"50%", width:22, height:22, display:"inline-flex", alignItems:"center", justifyContent:"center", fontSize:12, fontWeight:700 }}>{items.length}</span>
                       </div>
                       <div style={{ display:"flex", alignItems:"center", gap:14 }}>
-                        <span style={{ fontSize:12, color:"#a09080" }}>📅 Próx. entrega: <strong style={{ color:"#1a2340" }}>{items[0]?.fechaEntrega||"—"}</strong></span>
+                        {vistaLista === "dia"
+                          ? <span style={{ fontSize:12, color:"#a09080" }}>Total: <strong style={{ color:"#1a2340" }}>${items.reduce((t, p) => t + (parseFloat(p.precio)||0), 0).toLocaleString("es-AR")}</strong></span>
+                          : <span style={{ fontSize:12, color:"#a09080" }}>📅 Próx. entrega: <strong style={{ color:"#1a2340" }}>{items[0]?.fechaEntrega||"—"}</strong></span>}
                         <span style={{ fontSize:16, color:"#a09080", display:"inline-block", transform:exp?"rotate(0)":"rotate(-90deg)", transition:"transform .2s" }}>▾</span>
                       </div>
                     </div>
