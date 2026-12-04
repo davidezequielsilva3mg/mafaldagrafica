@@ -335,7 +335,7 @@ function TarjetaPedido({ p, saldo, onAbrir, mostrarCategoria = true, estadoEdita
   const parar = (e) => e.stopPropagation();
   return (
     <div onClick={onAbrir} className="tarjeta-pedido"
-      style={{ background: seleccionado ? "var(--c-tint)" : ven ? "#fff8f8" : hf ? "#fffdf0" : "#fff", borderRadius:14, padding:"12px 14px", marginBottom:10,
+      style={{ background: seleccionado ? "var(--c-tint)" : FILA_ESTADO[p.estado] || "#fff", borderRadius:14, padding:"12px 14px", marginBottom:10,
         borderLeft:`5px solid ${cc.accent}`, boxShadow:"0 2px 10px rgba(var(--c-pri-rgb),.08)", opacity: apagado ? .75 : 1, cursor: onAbrir ? "pointer" : "default" }}>
       <div style={{ display:"flex", gap:10, alignItems:"flex-start" }}>
         {onSeleccionar && (
@@ -555,11 +555,19 @@ function instalarOrdenTablas() {
 }
 
 const ESTADOS = ["Todos", "Pendiente", "En Producción", "Listo", "Entregado"];
+// Colores por estado: Pendiente gris · En Producción amarillo · Listo verde · Entregado rojo
 const ESTADO_COLOR = {
-  Pendiente:        { bg: "#f5f5f5", text: "#616161" },
-  "En Producción":  { bg: "#fff3e0", text: "#bf360c" },
-  Listo:            { bg: "#fff8e1", text: "#f57f17" },
-  Entregado:        { bg: "#e8f5e9", text: "#1b5e20" },
+  Pendiente:        { bg: "#e9ecef", text: "#495057" },
+  "En Producción":  { bg: "#ffe58f", text: "#7a5800" },
+  Listo:            { bg: "#b7ebc6", text: "#1b5e20" },
+  Entregado:        { bg: "#ffc9c9", text: "#b71c1c" },
+};
+// Fondo de todo el renglón / tarjeta según el estado (más suave que el del selector)
+const FILA_ESTADO = {
+  Pendiente:        "#f4f5f7",
+  "En Producción":  "#fff8d9",
+  Listo:            "#e8f7ec",
+  Entregado:        "#fdecec",
 };
 
 const EMPTY_FORM = {
@@ -16533,7 +16541,7 @@ export default function App() {
                               const hf  = isHoy(p);
                               return (
                                 <tr key={p.id} className="row-h"
-                                  style={{ borderBottom:"1px solid #f2f4f9", background:ven?"#fff8f8":hf?"#fffdf0":"#fff" }}
+                                  style={{ borderBottom:"1px solid #fff", background: FILA_ESTADO[p.estado] || "#fff" }}
                                   onClick={() => { setSelectedPedido(p); setView("detalle"); }}>
                                   <td style={{ padding:"12px 16px" }}>
                                     <div style={{ fontWeight:600, color:"#1a2340" }}>{p.nroOT && <span style={{ fontFamily:"monospace", fontSize:12, fontWeight:800, color:"var(--c-pri)", background:"var(--c-soft)", border:"1px solid var(--c-border)", borderRadius:5, padding:"1px 6px", marginRight:7, whiteSpace:"nowrap" }} data-orden-ignorar>{fmtOT(p.nroOT)}</span>}{p.nombre}</div>
