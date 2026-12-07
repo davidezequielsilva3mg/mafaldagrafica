@@ -11896,7 +11896,68 @@ function imprimirResumenCC({ cl, lista, anterior, saldoActual, empresa, periodo 
   win.document.close();
 }
 
+// Mensaje automático de deuda para mandarle al cliente (WhatsApp, copiar o imprimir)
+function armarMensajeDeuda({ cl, saldo, desde, items, anterior, empresa, conDetalle }) {
+  const nombre = (cl.nombre || "").trim().split(" ")[0];
+  const lineas = [
+    `¡Hola${nombre ? " " + nombre : ""}! 👋`,
+    `Te escribimos de ${empresa?.nombre || "la gráfica"}.`,
+    "",
+    `Te recordamos que tenés un saldo pendiente en tu cuenta corriente de *${$cc(saldo)}*${desde ? `, desde el ${fmtFecha(desde)}` : ""}.`,
+  ];
+  if (conDetalle && items.length) {
+    lineas.push("", "Detalle:");
+    if (anterior > 0.5) lineas.push(`• Saldo anterior: ${$cc(anterior)}`);
+    items.forEach(m => lineas.push(`• ${fmtFecha(m.fecha)} · ${m.tipo === "pago" ? "Pago recibido" : (m.descripcion || "Cargo")}: ${m.tipo === "pago" ? "-" : ""}${$cc(m.monto)}`));
+  }
+  lineas.push("", "Cuando puedas, avisanos para coordinar el pago. ¡Muchas gracias! 🙌");
+  return lineas.join("\n");
+}
+
+function MensajeDeudaModal({ cl, saldo, desde, items, anterior, empresa, onClose }) {
+  const [conDetalle, setConDetalle] = useState(false);
+  const [texto, setTexto] = useState(() => armarMensajeDeuda({ cl, saldo, desde, items, anterior, empresa, conDetalle:false }));
+  const [copiado, setCopiado] = useState(false);
+  const cambiarDetalle = (v) => { setConDetalle(v); setTexto(armarMensajeDeuda({ cl, saldo, desde, items, anterior, empresa, conDetalle:v })); };
+  const copiar = () => navigator.clipboard?.writeText(texto).then(() => { setCopiado(true); setTimeout(() => setCopiado(false), 2500); }).catch(() => {});
+  const whatsapp = () => { const tel = telWhatsapp(cl.telefono); window.open(tel ? `https://wa.me/${tel}?text=${encodeURIComponent(texto)}` : `https://wa.me/?text=${encodeURIComponent(texto)}`, "_blank"); };
+  const imprimir = () => {
+    const w = window.open("", "_blank", "width=600,height=700");
+    if (!w) { alert("Habilitá los popups para imprimir."); return; }
+    w.document.write(`<!DOCTYPE html><html><head><meta charset="UTF-8"/><title>Saldo · ${escHTML(`${cl.nombre||""} ${cl.apellido||""}`.trim())}</title>
+      <style>body{font-family:'DM Sans',Arial,sans-serif;padding:14mm;color:#1a2340;font-size:14px;line-height:1.6}pre{font-family:inherit;white-space:pre-wrap;margin:0}</style></head>
+      <body><pre>${escHTML(texto.replace(/\*/g, ""))}</pre><script>window.onload=()=>setTimeout(()=>window.print(),300)<\/script></body></html>`);
+    w.document.close();
+  };
+  const dias = desde ? Math.round((new Date(hoyISO() + "T00:00") - new Date(desde + "T00:00")) / 86400000) : null;
+  const bt = (bg, color, border) => ({ background:bg, color, border: border || "none", borderRadius:8, padding:"9px 16px", fontSize:13, fontWeight:700, cursor:"pointer" });
+  return (
+    <div style={{ position:"fixed", inset:0, background:"rgba(20,24,40,.5)", zIndex:2500, display:"flex", alignItems:"center", justifyContent:"center", padding:16 }} onClick={onClose}>
+      <div style={{ background:"#fff", borderRadius:16, width:"100%", maxWidth:540, maxHeight:"92vh", overflowY:"auto", padding:"20px 22px", boxShadow:"0 20px 60px rgba(0,0,0,.25)" }} onClick={e => e.stopPropagation()} data-msg-deuda>
+        <div style={{ fontSize:19, fontWeight:800, color:"#1a2340" }}>💬 Mensaje de saldo pendiente</div>
+        <div style={{ fontSize:13, color:"#4a5568", margin:"4px 0 12px" }}>
+          Debe <b style={{ color:"#c62828" }}>{$cc(saldo)}</b>{desde && <> desde el <b>{fmtFecha(desde)}</b> ({dias} día{dias !== 1 ? "s" : ""})</>}
+        </div>
+        <label style={{ display:"flex", alignItems:"center", gap:6, fontSize:13, color:"#4a5568", cursor:"pointer", marginBottom:8 }}>
+          <input type="checkbox" checked={conDetalle} onChange={e => cambiarDetalle(e.target.checked)} style={{ accentColor:"var(--c-pri)" }} aria-label="Incluir detalle"/>
+          Incluir el detalle de los movimientos
+        </label>
+        <textarea value={texto} onChange={e => setTexto(e.target.value)} rows={conDetalle ? 14 : 9} aria-label="Mensaje"
+          style={{ width:"100%", boxSizing:"border-box", padding:"10px 12px", borderRadius:10, border:"1.5px solid var(--c-border)", fontSize:14, fontFamily:"'DM Sans',sans-serif", lineHeight:1.5, resize:"vertical" }}/>
+        <div style={{ fontSize:11, color:"#a09080", margin:"4px 0 14px" }}>Lo podés retocar antes de mandarlo.{!cl.telefono && " Este cliente no tiene teléfono: WhatsApp te va a pedir elegir el contacto."}</div>
+        <div style={{ display:"flex", gap:8, flexWrap:"wrap", justifyContent:"flex-end" }}>
+          <button onClick={onClose} style={bt("transparent", "#a09080", "1.5px solid var(--c-border)")}>Cerrar</button>
+          <button onClick={imprimir} style={bt("#fff", "#4a5568", "1.5px solid var(--c-border)")}>🖨️ Imprimir</button>
+          <button onClick={copiar} style={bt("#fff", "var(--c-pri)", "1.5px solid var(--c-pri)")}>{copiado ? "✅ Copiado" : "📋 Copiar"}</button>
+          <button onClick={whatsapp} style={bt("#25d366", "#fff")}>📲 Enviar por WhatsApp</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function CuentaCorrienteCliente({ cl, pedidos, empresa }) {
+  const [msgDeuda, setMsgDeuda] = useState(false);
   const [movs, setMovs] = useState([]);
   const [ventas, setVentas] = useState([]);
   const [periodo, setPeriodo] = useState("pendiente");   // pendiente | todo
@@ -11904,6 +11965,9 @@ function CuentaCorrienteCliente({ cl, pedidos, empresa }) {
   useEffect(() => onSnapshot(query(collection(db, "ventas"), where("clienteId", "==", cl.fireId)), s => setVentas(s.docs.map(d => ({ ...d.data(), fireId:d.id }))), () => {}), [cl.fireId]);
   const todo = armarMovimientosCC(cl, movs, pedidos, ventas);
   const { lista, anterior } = periodo === "todo" ? { lista: todo.lista, anterior: todo.inicial } : recortarPendiente(todo);
+  // Lo que debe y desde cuándo: desde el primer cargo después de la última vez que la cuenta quedó en $0
+  const pend = recortarPendiente(todo);
+  const desdeDeuda = pend.anterior > 0.5 ? (todo.lista[0]?.fecha || "") : (pend.lista.find(m => m.tipo === "cargo")?.fecha || "");
   const th = { padding:"9px 14px", textAlign:"left", fontSize:11, fontWeight:700, color:"#a09080", textTransform:"uppercase", letterSpacing:".6px", borderBottom:"1px solid var(--c-row2)" };
   const td = { padding:"10px 14px", verticalAlign:"top" };
   return (
@@ -11916,10 +11980,15 @@ function CuentaCorrienteCliente({ cl, pedidos, empresa }) {
             <option value="pendiente">Pendiente (desde que quedó en $0)</option>
             <option value="todo">Todo el historial</option>
           </select>
+          {todo.saldoActual > 0.5 && (
+            <button onClick={() => setMsgDeuda(true)}
+              style={{ background:"#25d366", color:"#fff", border:"none", padding:"8px 16px", borderRadius:8, fontSize:13, fontWeight:700, cursor:"pointer" }}>💬 Mensaje de deuda</button>
+          )}
           <button onClick={() => imprimirResumenCC({ cl, lista, anterior, saldoActual: todo.saldoActual, empresa, periodo })}
             style={{ background:"var(--c-pri)", color:"#fff", border:"none", padding:"8px 16px", borderRadius:8, fontSize:13, fontWeight:700, cursor:"pointer" }}>🖨️ Imprimir resumen</button>
         </div>
       </div>
+      {msgDeuda && <MensajeDeudaModal cl={cl} saldo={todo.saldoActual} desde={desdeDeuda} items={pend.lista} anterior={pend.anterior} empresa={empresa} onClose={() => setMsgDeuda(false)}/>}
       {lista.length === 0 && !(Math.abs(anterior) > 0.5) ? (
         <div style={{ padding:28, textAlign:"center", color:"#a09080", fontSize:14 }}>{periodo === "todo" ? "Sin movimientos en cuenta corriente" : "No hay nada pendiente"}</div>
       ) : (
@@ -15415,6 +15484,94 @@ function imprimirConConfig(fn, empresa, configCargada) {
   fn(empresa);
 }
 
+// ── Aviso de pedidos vencidos: al entrar (y cada tanto) avisa y deja elegir la nueva fecha ──
+// Vencido = fecha de entrega anterior a hoy y todavía Pendiente o En Producción (los Listos ya están hechos).
+// "Después" lo oculta 2 horas; "Saltar" no vuelve a avisar ese pedido en el día.
+function AvisoVencidos({ pedidos, showToast }) {
+  const [ahora, setAhora] = useState(Date.now());
+  useEffect(() => { const t = setInterval(() => setAhora(Date.now()), 5 * 60 * 1000); return () => clearInterval(t); }, []);
+  const hoy = hoyISO();
+  const leer = (k, def) => { try { return JSON.parse(localStorage.getItem(k) || "null") ?? def; } catch(e) { return def; } };
+  const guardar = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch(e) {} };
+  const [saltados, setSaltados] = useState(() => leer("vencidos_saltados_" + hoy, []));
+  const [despues, setDespues] = useState(() => leer("vencidos_despues", 0));
+  const [fechas, setFechas] = useState({});
+  const [guardando, setGuardando] = useState(null);
+  const vencidos = pedidos
+    .filter(p => p.fireId && p.fechaEntrega && p.fechaEntrega < hoy && (p.estado === "Pendiente" || p.estado === "En Producción") && !saltados.includes(p.fireId))
+    .sort((a, b) => a.fechaEntrega.localeCompare(b.fechaEntrega));
+  if (!vencidos.length || ahora < despues) return null;
+
+  const diasDe = (f) => { const [y,m,d] = f.split("-").map(Number); const [Y,M,D] = hoy.split("-").map(Number); return Math.round((new Date(Y, M-1, D) - new Date(y, m-1, d)) / 86400000); };
+  const fechaDe = (p) => fechas[p.fireId] || hoy;
+  const reprogramar = async (p, f) => {
+    if (!f || f < hoy) { showToast("Elegí hoy o una fecha posterior", "error"); return; }
+    setGuardando(p.fireId);
+    try {
+      await updateDoc(doc(db, "pedidos", p.fireId), { fechaEntrega: f,
+        reprogramaciones: [...(p.reprogramaciones || []), { de: p.fechaEntrega, a: f, el: new Date().toISOString() }] });
+      showToast(`${p.nroOT ? fmtOT(p.nroOT) + " · " : ""}${p.nombre || "Pedido"} → ${fechaConDia(f)} ✅`);
+    } catch(e) { console.error(e); showToast("No se pudo cambiar la fecha", "error"); }
+    setGuardando(null);
+  };
+  const saltar = (p) => { const n = [...saltados, p.fireId]; setSaltados(n); guardar("vencidos_saltados_" + hoy, n); };
+  const masTarde = () => { const t = Date.now() + 2 * 60 * 60 * 1000; setDespues(t); guardar("vencidos_despues", t); };
+  const chip = (p, f, label) => (
+    <button key={label} type="button" onClick={() => setFechas(x => ({ ...x, [p.fireId]: f }))}
+      style={{ padding:"4px 10px", borderRadius:14, fontSize:12, fontWeight:700, cursor:"pointer",
+        border:`1.5px solid ${fechaDe(p) === f ? "var(--c-pri)" : "var(--c-border)"}`, background: fechaDe(p) === f ? "var(--c-tint)" : "#fff", color: fechaDe(p) === f ? "var(--c-pri)" : "#4a5568" }}>{label}</button>
+  );
+
+  return (
+    <div style={{ position:"fixed", inset:0, background:"rgba(20,24,40,.55)", zIndex:3000, display:"flex", alignItems:"center", justifyContent:"center", padding:16 }} data-aviso-vencidos>
+      <div style={{ background:"#fff", borderRadius:18, width:"100%", maxWidth:620, maxHeight:"90vh", display:"flex", flexDirection:"column", boxShadow:"0 20px 60px rgba(0,0,0,.25)" }}>
+        <div style={{ padding:"18px 22px 12px", borderBottom:"1px solid var(--c-row2)" }}>
+          <div style={{ fontSize:20, fontWeight:800, color:"#c62828" }}>⚠️ {vencidos.length === 1 ? "Hay un pedido vencido" : `Hay ${vencidos.length} pedidos vencidos`}</div>
+          <div style={{ fontSize:13, color:"#a09080", marginTop:2 }}>¿Para qué fecha los pasás?</div>
+        </div>
+        <div style={{ overflowY:"auto", padding:"12px 22px", display:"flex", flexDirection:"column", gap:10 }}>
+          {vencidos.map(p => {
+            const dias = diasDe(p.fechaEntrega), ec = ESTADO_COLOR[p.estado] || {};
+            return (
+              <div key={p.fireId} style={{ border:"1.5px solid #ffcdd2", background:"#fffafa", borderRadius:12, padding:"12px 14px" }} data-vencido>
+                <div style={{ display:"flex", justifyContent:"space-between", gap:10, alignItems:"flex-start", flexWrap:"wrap" }}>
+                  <div style={{ minWidth:0, flex:"1 1 240px" }}>
+                    <div style={{ fontWeight:800, color:"#1a2340" }}>
+                      {p.nroOT && <span style={{ fontFamily:"monospace", fontSize:12, color:"var(--c-pri)", marginRight:6 }}>{fmtOT(p.nroOT)}</span>}{p.nombre || "Pedido"}
+                    </div>
+                    <div style={{ fontSize:12, color:"#4a5568" }}>{p.cliente}{p.categoria ? ` · ${p.categoria}` : ""}</div>
+                  </div>
+                  <div style={{ textAlign:"right" }}>
+                    <div style={{ fontSize:12, fontWeight:700, color:"#c62828" }}>Vencía {fmtFecha(p.fechaEntrega)}</div>
+                    <div style={{ fontSize:11, color:"#a09080" }}>hace {dias} día{dias !== 1 ? "s" : ""} · <span style={{ background:ec.bg, color:ec.text, borderRadius:10, padding:"0 6px", fontWeight:700 }}>{p.estado}</span></div>
+                  </div>
+                </div>
+                <div style={{ display:"flex", gap:6, alignItems:"center", flexWrap:"wrap", marginTop:10 }}>
+                  {chip(p, hoy, "Hoy")}{chip(p, moverDia(hoy, 1), "Mañana")}{chip(p, moverDia(hoy, 2), "Pasado")}
+                  <input type="date" min={hoy} value={fechaDe(p)} onChange={e => setFechas(x => ({ ...x, [p.fireId]: e.target.value }))} aria-label="Nueva fecha"
+                    style={{ padding:"5px 8px", borderRadius:8, border:"1.5px solid var(--c-border)", fontSize:13, fontFamily:"'DM Sans',sans-serif" }}/>
+                  <div style={{ display:"flex", gap:6, marginLeft:"auto" }}>
+                    <button type="button" onClick={() => saltar(p)} title="No avisar más este pedido hoy"
+                      style={{ background:"transparent", border:"1.5px solid var(--c-border)", color:"#a09080", borderRadius:8, padding:"6px 10px", fontSize:12, fontWeight:600, cursor:"pointer" }}>Saltar</button>
+                    <button type="button" disabled={guardando === p.fireId} onClick={() => reprogramar(p, fechaDe(p))}
+                      style={{ background:"var(--c-pri)", color:"#fff", border:"none", borderRadius:8, padding:"6px 14px", fontSize:13, fontWeight:700, cursor:"pointer", opacity: guardando === p.fireId ? .6 : 1 }}>
+                      {guardando === p.fireId ? "…" : `Pasar al ${fechaConDia(fechaDe(p)).replace(/\/\d{4}$/, "").replace(/^./, c => c.toLowerCase())}`}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        <div style={{ padding:"12px 22px", borderTop:"1px solid var(--c-row2)", display:"flex", justifyContent:"flex-end" }}>
+          <button type="button" onClick={masTarde}
+            style={{ background:"#fff", border:"1.5px solid var(--c-border)", color:"#4a5568", borderRadius:8, padding:"8px 16px", fontSize:13, fontWeight:700, cursor:"pointer" }}>⏰ Recordarme en 2 horas</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [pedidos, setPedidos]             = useState([]);
   const [loading, setLoading]             = useState(true);
@@ -16964,6 +17121,7 @@ export default function App() {
           onClose={() => setEntregaMultiple(null)}
         />
       )}
+      {user && <AvisoVencidos pedidos={pedidos} showToast={showToast}/>}
       {entregaModal && (
         <EntregaModal
           pedido={entregaModal.pedido}
