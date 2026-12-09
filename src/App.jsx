@@ -12828,7 +12828,8 @@ function CajaDiariaView({ showToast }) {
   const cuentaPorId = (id) => cfg.cuentas.find(c => c.id === id);
   const monedaDe    = (id) => cuentaPorId(id)?.moneda || "ARS";
   const nombreCuenta = (id) => { const c = cuentaPorId(id); return c ? `${c.icono||""} ${c.nombre}`.trim() : (id || "—"); };
-  const iconoCat = (tipo, nombre) => ((tipo === "ingreso" ? cfg.catsIngreso : cfg.catsEgreso).find(c => c.nombre === nombre)?.icono) || (tipo === "ingreso" ? "⬆️" : "⬇️");
+  const iconoCat = (tipo, nombre) => nombre === CAT_DIF_CAJA ? "⚖️" : ((tipo === "ingreso" ? cfg.catsIngreso : cfg.catsEgreso).find(c => c.nombre === nombre)?.icono) || (tipo === "ingreso" ? "⬆️" : "⬇️");
+  const movsNumeros = useMemo(() => conDiferenciasDeCaja(movs), [movs]);   // para Resumen y Movimientos (no para saldos)
 
   const saldos = useMemo(() => {
     const s = {};
@@ -12894,14 +12895,14 @@ function CajaDiariaView({ showToast }) {
           onNuevo={(tipo) => setForm({ tipo, fecha })} onEditar={(m) => setForm({ ...m })} onBorrar={borrar}/>
       )}
       {cargado && vista === "movimientos" && (
-        <CajaMovimientos movs={movs} cfg={cfg} nombreCuenta={nombreCuenta} monedaDe={monedaDe} iconoCat={iconoCat}
-          onEditar={(m) => setForm({ ...m })} onBorrar={borrar}/>
+        <CajaMovimientos movs={movsNumeros} cfg={cfg} nombreCuenta={nombreCuenta} monedaDe={monedaDe} iconoCat={iconoCat}
+          onEditar={(m) => setForm({ ...(m._orig || m) })} onBorrar={(m) => borrar(m._orig || m)}/>
       )}
       {cargado && vista === "cierres" && (
         <CajaCierres cierres={cierres} movs={movs} cfg={cfg} onCerrar={setCierreFecha}/>
       )}
       {cargado && vista === "resumen" && (
-        <CajaResumen movs={movs} cfg={cfg} monedaDe={monedaDe} iconoCat={iconoCat} saldos={saldos}/>
+        <CajaResumen movs={movsNumeros} cfg={cfg} monedaDe={monedaDe} iconoCat={iconoCat} saldos={saldos}/>
       )}
       {cargado && vista === "ajustes" && (
         <CajaAjustes key={JSON.stringify(cfg)} cfg={cfg} guardarCfg={guardarCfg} saldos={saldos} movs={movs} showToast={showToast} onImportar={() => setImportando(true)}/>
@@ -13401,6 +13402,18 @@ function ModalMovCaja({ inicial, cfg, guardarCfg, movs = [], monedaDe, showToast
 // ── Cierre del día ───────────────────────────────────────────────────────
 // Cada noche: se cuenta lo que hay en cada caja y se compara con lo que dice la app.
 // Si hay diferencia, se registra un ajuste (origen:"cierre") y el cierre queda guardado en "cajaCierres".
+// Faltantes y sobrantes: para los números (Resumen, Movimientos) cada ajuste de caja cuenta como
+// egreso (faltó plata) o ingreso (sobró) en la categoría "Diferencia de caja".
+// Los ajustes de la importación del gestor (saldos iniciales) no son ganancia ni pérdida: quedan afuera.
+const CAT_DIF_CAJA = "Diferencia de caja";
+function conDiferenciasDeCaja(movs) {
+  return movs.map(m => {
+    if (m.tipo !== "ajuste" || m.origen === "gestor") return m;
+    const v = parseFloat(m.monto) || 0;
+    if (!v) return m;
+    return { ...m, tipo: v > 0 ? "ingreso" : "egreso", monto: Math.abs(v), categoria: CAT_DIF_CAJA, subcategoria: "", _orig: m };
+  });
+}
 const saldoAlCierre = (movs, cuentaId, fecha) =>
   movs.filter(m => (m.fecha||"") <= fecha).reduce((s, m) => s + efectoEnCuenta(m, cuentaId), 0);
 const redondear2 = (n) => Math.round((parseFloat(n)||0) * 100) / 100;
@@ -15149,7 +15162,60 @@ function CambiarPin({ showToast }) {
 }
 
 // ── Modal Confirmar Entrega ───────────────────────────────────────────────
-function EntregaModal({ pedido, onConfirmar, onClose }) {
+// ── ¿A qué cuenta corriente va? (al entregar: puede ir a la de otro cliente, ej: retira otra persona de la misma empresa) ──
+const nombreClienteCC = (c) => `${c?.nombre||""} ${c?.apellido||""}`.trim() || c?.empresa || "Cliente";
+function ElegirCuentaCliente({ clientes, propioLabel, value, onChange }) {
+  // value: "" = la cuenta propia (del cliente del pedido) · fireId = la cuenta de otro cliente
+  const [otro, setOtro] = useState(!!value || !propioLabel);
+  const [busq, setBusq] = useState("");
+  const elegido = clientes.find(c => c.fireId === value);
+  const q = normTxt(busq);
+  const lista = q ? clientes.filter(c => normTxt(`${nombreClienteCC(c)} ${c.empresa||""} ${c.telefono||""}`).includes(q)).slice(0, 8) : [];
+  const opt = (activo) => ({ flex:1, padding:"8px 10px", borderRadius:8, fontSize:12, fontWeight:700, cursor:"pointer", textAlign:"center",
+    border:`2px solid ${activo ? "var(--c-pri)" : "var(--c-border)"}`, background: activo ? "var(--c-tint)" : "#fff", color: activo ? "var(--c-pri)" : "#4a5568" });
+  return (
+    <div style={{ marginBottom:14 }} data-elegir-cuenta>
+      <label style={{ display:"block", fontSize:13, fontWeight:600, color:"#4a5568", marginBottom:8 }}>📒 ¿A qué cuenta corriente va?</label>
+      {propioLabel && (
+        <div style={{ display:"flex", gap:8, marginBottom: otro ? 8 : 0 }}>
+          <button type="button" onClick={() => { setOtro(false); onChange(""); }} style={opt(!otro)}>{propioLabel}</button>
+          <button type="button" onClick={() => setOtro(true)} style={opt(otro)}>👥 A la de otro cliente</button>
+        </div>
+      )}
+      {otro && (elegido ? (
+        <div style={{ display:"flex", alignItems:"center", gap:8, background:"#e8f5e9", border:"1.5px solid #a5d6a7", borderRadius:8, padding:"8px 12px" }}>
+          <div style={{ flex:1, minWidth:0 }}>
+            <div style={{ fontWeight:700, color:"#1a2340", fontSize:14 }}>{nombreClienteCC(elegido)}</div>
+            <div style={{ fontSize:11, color:"#4a5568" }}>{[elegido.empresa, elegido.telefono].filter(Boolean).join(" · ")}{parseFloat(elegido.saldoCuenta) > 0 ? ` · ya debe $${parseFloat(elegido.saldoCuenta).toLocaleString("es-AR")}` : ""}</div>
+          </div>
+          <button type="button" onClick={() => { onChange(""); setBusq(""); if (!propioLabel) setOtro(true); }}
+            style={{ background:"transparent", border:"none", color:"var(--c-pri)", fontSize:12, fontWeight:700, cursor:"pointer" }}>Cambiar</button>
+        </div>
+      ) : (
+        <div style={{ position:"relative" }}>
+          <input value={busq} onChange={e => setBusq(e.target.value)} placeholder="Buscá el cliente o la empresa…" autoFocus aria-label="Buscar cliente para la cuenta"
+            style={{ width:"100%", padding:"9px 12px", borderRadius:8, border:"1.5px solid var(--c-border)", fontSize:14, outline:"none", boxSizing:"border-box" }}/>
+          {lista.length > 0 && (
+            <div style={{ border:"1px solid var(--c-border)", borderRadius:8, marginTop:4, overflow:"hidden", maxHeight:220, overflowY:"auto" }}>
+              {lista.map(c => (
+                <div key={c.fireId} onClick={() => { onChange(c.fireId); setBusq(""); }}
+                  style={{ padding:"8px 12px", cursor:"pointer", borderBottom:"1px solid var(--c-row)", background:"#fff", fontSize:13 }}
+                  onMouseEnter={e => e.currentTarget.style.background = "var(--c-softer)"} onMouseLeave={e => e.currentTarget.style.background = "#fff"}>
+                  <b style={{ color:"#1a2340" }}>{nombreClienteCC(c)}</b>
+                  <span style={{ color:"#a09080", fontSize:12 }}>{c.empresa ? ` · ${c.empresa}` : ""}{c.telefono ? ` · ${c.telefono}` : ""}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {q && !lista.length && <div style={{ fontSize:12, color:"#a09080", marginTop:4 }}>No encontré clientes con "{busq}".</div>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function EntregaModal({ pedido, clientes = [], onConfirmar, onClose }) {
+  const [ctaClienteId, setCtaClienteId] = useState("");   // "" = la del cliente del pedido
   const [metodoPago, setMetodoPago] = useState("Efectivo");
   const saldo = parseFloat(pedido.precio||0) - parseFloat(pedido.seña||0);
   const cajaCfg = useCajaCfg();
@@ -15161,7 +15227,8 @@ function EntregaModal({ pedido, onConfirmar, onClose }) {
   const cobra = esCtaCte ? 0 : Math.min(Math.max(0, parseMonto(montoTxt)), Math.max(0, saldo));
   const resto = Math.max(0, saldo - cobra);
   const vaACaja = !esCtaCte && cobra > 0;
-  const sinClienteParaResto = resto > 0 && !pedido.clienteId;
+  const sinClienteParaResto = resto > 0 && !pedido.clienteId && !ctaClienteId;
+  const clienteCta = ctaClienteId ? clientes.find(c => c.fireId === ctaClienteId) : null;
 
   return (
     <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,.5)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:600 }} onClick={onClose}>
@@ -15218,10 +15285,14 @@ function EntregaModal({ pedido, onConfirmar, onClose }) {
           </div>
         )}
         {resto > 0 && (
+          <ElegirCuentaCliente clientes={clientes} value={ctaClienteId} onChange={setCtaClienteId}
+            propioLabel={pedido.clienteId ? `👤 A la de ${pedido.cliente || "este cliente"}` : ""}/>
+        )}
+        {resto > 0 && (
           <div style={{ background: sinClienteParaResto ? "#ffebee" : "#fff8e1", color: sinClienteParaResto ? "#c62828" : "#e65100", borderRadius:8, padding:"10px 12px", fontSize:13, fontWeight:600, marginBottom:16 }}>
             {sinClienteParaResto
-              ? <>⚠️ Quedan ${resto.toLocaleString("es-AR")} sin pagar y el pedido no tiene un cliente vinculado. Editá el pedido y elegí el cliente para pasarlo a su cuenta corriente.</>
-              : <>📒 ${resto.toLocaleString("es-AR")} pasan a la cuenta corriente de <b>{pedido.cliente}</b>.</>}
+              ? <>⚠️ Quedan ${resto.toLocaleString("es-AR")} sin pagar y el pedido no tiene un cliente vinculado. Elegí arriba a qué cliente se lo cargás.</>
+              : <>📒 ${resto.toLocaleString("es-AR")} pasan a la cuenta corriente de <b>{clienteCta ? nombreClienteCC(clienteCta) : pedido.cliente}</b>.</>}
           </div>
         )}
 
@@ -15230,7 +15301,7 @@ function EntregaModal({ pedido, onConfirmar, onClose }) {
             style={{ flex:1, padding:"11px", background:"transparent", border:"1.5px solid var(--c-border)", color:"#a09080", borderRadius:8, fontSize:14, fontWeight:600, cursor:"pointer" }}>
             Cancelar
           </button>
-          <button disabled={saving || sinClienteParaResto} onClick={async ()=>{ setSaving(true); try { await onConfirmar(pedido, metodoPago, vaACaja ? cuenta : "", cobra); } catch(e) { console.error(e); setSaving(false); } }}
+          <button disabled={saving || sinClienteParaResto} onClick={async ()=>{ setSaving(true); try { await onConfirmar(pedido, metodoPago, vaACaja ? cuenta : "", cobra, ctaClienteId); } catch(e) { console.error(e); setSaving(false); } }}
             style={{ flex:2, padding:"11px", background: sinClienteParaResto ? "var(--c-border)" : "var(--c-pri)", color:"#fff", border:"none", borderRadius:8, fontSize:14, fontWeight:700, cursor: sinClienteParaResto ? "default" : "pointer" }}>
             {saving ? "Registrando..." : "✅ Confirmar Entrega"}
           </button>
@@ -15296,8 +15367,9 @@ function ModalPagoPedido({ pedido, onClose, showToast }) {
 }
 
 // ── Modal: Entrega múltiple ──────────────────────────────────────────────
-function EntregaMultipleModal({ pedidos, onConfirmar, onClose }) {
+function EntregaMultipleModal({ pedidos, clientes = [], onConfirmar, onClose }) {
   const [metodoPago, setMetodoPago] = useState("Efectivo");
+  const [ctaClienteId, setCtaClienteId] = useState("");   // "" = cada pedido a la cuenta de su cliente
   const [saving, setSaving]         = useState(false);
   const cajaCfg = useCajaCfg();
   const [cuenta, setCuenta] = useState("");
@@ -15308,7 +15380,7 @@ function EntregaMultipleModal({ pedidos, onConfirmar, onClose }) {
 
   const confirmar = async () => {
     setSaving(true);
-    try { await onConfirmar(pedidos, metodoPago, metodoPago !== "Cuenta Corriente" ? cuenta : ""); }
+    try { await onConfirmar(pedidos, metodoPago, metodoPago !== "Cuenta Corriente" ? cuenta : "", metodoPago === "Cuenta Corriente" ? ctaClienteId : ""); }
     catch(e) { console.error(e); alert("Hubo un error al registrar las entregas."); setSaving(false); }
   };
 
@@ -15346,7 +15418,11 @@ function EntregaMultipleModal({ pedidos, onConfirmar, onClose }) {
                 border:`2px solid ${metodoPago===m?"var(--c-pri)":"var(--c-border)"}`, background:metodoPago===m?"var(--c-pri)":"#fff", color:metodoPago===m?"#fff":"#4a5568" }}>{l}</button>
           ))}
         </div>
-        {metodoPago==="Cuenta Corriente" && sinCliente>0 && (
+        {metodoPago==="Cuenta Corriente" && total > 0 && (
+          <ElegirCuentaCliente clientes={clientes} value={ctaClienteId} onChange={setCtaClienteId}
+            propioLabel={(() => { const ids = [...new Set(pedidos.map(p => p.clienteId).filter(Boolean))]; return ids.length === 1 ? `👤 A la de ${pedidos.find(p => p.clienteId)?.cliente || "este cliente"}` : "👤 A la de cada cliente"; })()}/>
+        )}
+        {metodoPago==="Cuenta Corriente" && sinCliente>0 && !ctaClienteId && (
           <div style={{ fontSize:12, color:"#c62828", background:"#ffebee", padding:"8px 12px", borderRadius:7, marginBottom:16 }}>
             ⚠️ {sinCliente} pedido{sinCliente!==1?"s no tienen":" no tiene"} cliente vinculado: se marcan entregados pero no suman a ninguna cuenta corriente.
           </div>
@@ -15888,8 +15964,8 @@ export default function App() {
   const [entregaMultiple, setEntregaMultiple] = useState(null); // array de pedidos
 
   const saldoPedido = (p) => Math.max(0, parseFloat(p.precio||0) - parseFloat(p.seña||0));
-  const confirmarEntrega = async (pedido, metodoPago, cuenta, montoCobrado) => {
-    const { cobrado, resto } = await registrarEntrega(pedido, metodoPago, cuenta, montoCobrado);
+  const confirmarEntrega = async (pedido, metodoPago, cuenta, montoCobrado, ctaClienteId) => {
+    const { cobrado, resto } = await registrarEntrega(pedido, metodoPago, cuenta, montoCobrado, ctaClienteId);
     setEntregaModal(null);
     const partes = [];
     if (cobrado > 0) partes.push(`$${cobrado.toLocaleString("es-AR")} a la caja`);
@@ -15897,21 +15973,26 @@ export default function App() {
     showToast(`Pedido entregado${partes.length ? " · " + partes.join(" · ") : ""} ✅`);
   };
 
-  const confirmarEntregaMultiple = async (lista, metodoPago, cuenta) => {
-    for (const p of lista) await registrarEntrega(p, metodoPago, cuenta);
+  const confirmarEntregaMultiple = async (lista, metodoPago, cuenta, ctaClienteId) => {
+    for (const p of lista) await registrarEntrega(p, metodoPago, cuenta, undefined, ctaClienteId);
     const total = lista.reduce((s,p) => s + saldoPedido(p), 0);
     setEntregaMultiple(null);
     showToast(`${lista.length} pedido${lista.length!==1?"s":""} entregado${lista.length!==1?"s":""} · $${total.toLocaleString("es-AR")} ${metodoPago === "Cuenta Corriente" ? "a cuenta corriente" : "entraron a la caja"} ✅`);
   };
 
-  const registrarEntrega = async (pedido, metodoPago, cuenta, montoCobrado) => {
+  const registrarEntrega = async (pedido, metodoPago, cuenta, montoCobrado, ctaClienteId) => {
+    // Cuenta corriente: la del cliente del pedido, salvo que se elija la de otro (ej: retira otra persona de la misma empresa)
+    const idCta = ctaClienteId || pedido.clienteId || "";
+    const otraCuenta = !!ctaClienteId && ctaClienteId !== pedido.clienteId;
     const saldoEnt = saldoPedido(pedido);
     // Lo que paga al retirar (puede ser menos que el saldo: el resto va a su cuenta corriente)
     const cobrado = metodoPago === "Cuenta Corriente" ? 0
       : Math.round(Math.min(saldoEnt, Math.max(0, montoCobrado === undefined ? saldoEnt : parseFloat(montoCobrado)||0)) * 100) / 100;
     const resto = Math.round((saldoEnt - cobrado) * 100) / 100;
     // 1. Marcar pedido como entregado
-    await updateDoc(doc(db, "pedidos", pedido.fireId), { estado: "Entregado", pagadoAlEntregar: cobrado, aCuentaCorriente: resto, fechaEntregado: hoyISO() });
+    const clCta = otraCuenta ? clientes.find(c => c.fireId === idCta) : null;
+    await updateDoc(doc(db, "pedidos", pedido.fireId), { estado: "Entregado", pagadoAlEntregar: cobrado, aCuentaCorriente: resto, fechaEntregado: hoyISO(),
+      ...(resto > 0 && otraCuenta ? { ctaCteClienteId: idCta, ctaCteClienteNombre: nombreClienteCC(clCta) } : {}) });
     // 2. Registrar en ventas de finanzas
     const ventasSnap = await getDocs(collection(db, "ventas"));
     const numero = ventasSnap.size + 1;
@@ -15936,14 +16017,15 @@ export default function App() {
       catch(e) { console.error(e); showToast("Se entregó, pero el cobro no entró a la caja","error"); }
     }
     // 4. Lo que queda sin pagar va a la cuenta corriente del cliente
-    if (resto > 0 && pedido.clienteId) {
-      const clSnap = await getDoc(doc(db, "clientes", pedido.clienteId));
+    if (resto > 0 && idCta) {
+      const clSnap = await getDoc(doc(db, "clientes", idCta));
       if (clSnap.exists()) {
         const nuevoSaldo = (parseFloat(clSnap.data().saldoCuenta)||0) + resto;
-        await updateDoc(doc(db, "clientes", pedido.clienteId), { saldoCuenta: nuevoSaldo });
+        await updateDoc(doc(db, "clientes", idCta), { saldoCuenta: nuevoSaldo });
         await addDoc(collection(db, "movimientosCuenta"), {
-          clienteId: pedido.clienteId, tipo:"cargo", monto: resto, fecha: hoyISO(),
-          descripcion: `Saldo pedido ${pedido.nroOT ? fmtOT(pedido.nroOT) + " · " : ""}${pedido.nombre||""}`, pedidoId: pedido.fireId, creadoEn: new Date().toISOString(),
+          clienteId: idCta, tipo:"cargo", monto: resto, fecha: hoyISO(),
+          descripcion: `Saldo pedido ${pedido.nroOT ? fmtOT(pedido.nroOT) + " · " : ""}${pedido.nombre||""}${otraCuenta && pedido.cliente ? ` (retiró ${pedido.cliente})` : ""}`,
+          pedidoId: pedido.fireId, ...(otraCuenta ? { clienteOriginalId: pedido.clienteId || "", clienteOriginal: pedido.cliente || "" } : {}), creadoEn: new Date().toISOString(),
         });
       }
     }
@@ -17117,6 +17199,7 @@ export default function App() {
       {entregaMultiple && (
         <EntregaMultipleModal
           pedidos={entregaMultiple}
+          clientes={clientes}
           onConfirmar={confirmarEntregaMultiple}
           onClose={() => setEntregaMultiple(null)}
         />
@@ -17125,6 +17208,7 @@ export default function App() {
       {entregaModal && (
         <EntregaModal
           pedido={entregaModal.pedido}
+          clientes={clientes}
           onConfirmar={confirmarEntrega}
           onClose={() => setEntregaModal(null)}
         />
