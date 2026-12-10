@@ -12908,7 +12908,7 @@ function CajaDiariaView({ showToast }) {
         <CajaAjustes key={JSON.stringify(cfg)} cfg={cfg} guardarCfg={guardarCfg} saldos={saldos} movs={movs} showToast={showToast} onImportar={() => setImportando(true)}/>
       )}
 
-      {cierreFecha && <ModalCierreDia fecha={cierreFecha} cfg={cfg} movs={movs} cierreAnterior={cierres.find(x => x.fecha === cierreFecha)} showToast={showToast} onClose={() => setCierreFecha(null)}/>}
+      {cierreFecha && <ModalCierreDia fecha={cierreFecha} cfg={cfg} movs={movs} cierres={cierres} cierreAnterior={cierres.find(x => x.fecha === cierreFecha)} showToast={showToast} onClose={() => setCierreFecha(null)}/>}
       {importando && <ImportarGestor cfg={cfg} guardarCfg={guardarCfg} movs={movs} showToast={showToast} onClose={() => setImportando(false)}/>}
       {form && (
         <ModalMovCaja inicial={form} cfg={cfg} guardarCfg={guardarCfg} movs={movs} monedaDe={monedaDe} showToast={showToast} onClose={() => setForm(null)}/>
@@ -13420,16 +13420,34 @@ const redondear2 = (n) => Math.round((parseFloat(n)||0) * 100) / 100;
 const DIAS_CORTOS = ["Dom","Lun","Mar","Mié","Jue","Vie","Sáb"];
 const diaSemana = (f) => { const [y,m,d] = f.split("-").map(Number); return new Date(y, m-1, d).getDay(); };
 
-function ModalCierreDia({ fecha, cfg, movs, cierreAnterior, showToast, onClose }) {
+// Último cierre anterior a "fecha" en el que se contó esa caja
+function ultimoCierreDe(cierres, cuentaId, fecha) {
+  return (cierres||[]).filter(x => (x.fecha||"") < fecha && (x.cajas||[]).some(c => c.cuenta === cuentaId && c.contado !== null && c.contado !== undefined))
+    .sort((a, b) => b.fecha.localeCompare(a.fecha))
+    .map(x => ({ fecha: x.fecha, monto: redondear2(x.cajas.find(c => c.cuenta === cuentaId).contado) }))[0] || null;
+}
+
+function ModalCierreDia({ fecha, cfg, movs, cierres = [], cierreAnterior, showToast, onClose }) {
   const [contado, setContado] = useState(() => Object.fromEntries((cierreAnterior?.cajas||[]).map(c => [c.cuenta, ""])));
+  // Por caja: "final" = pongo cuánto hay · "suma" = parto del último cierre y pongo lo que entró (o salió) desde entonces
+  const [modo, setModo] = useState({});
+  const [sumas, setSumas] = useState({});
   const [nota, setNota] = useState("");
   const [saving, setSaving] = useState(false);
   const filas = cfg.cuentas.map(c => {
     const app = redondear2(saldoAlCierre(movs, c.id, fecha));
-    const v = contado[c.id];
-    const tiene = v !== undefined && v !== "";
-    const real = tiene ? redondear2(parseMonto(v)) : null;
-    return { c, app, tiene, real, dif: tiene ? redondear2(real - app) : 0 };
+    const ult = ultimoCierreDe(cierres, c.id, fecha);
+    const movApp = ult ? redondear2(app - saldoAlCierre(movs, c.id, ult.fecha)) : null;   // lo que cargó la app desde ese cierre
+    const m = ult && modo[c.id] === "suma" ? "suma" : "final";
+    let tiene, real;
+    if (m === "suma") {
+      const v = sumas[c.id]; tiene = v !== undefined && v !== "";
+      real = tiene ? redondear2(ult.monto + parseMonto(v)) : null;
+    } else {
+      const v = contado[c.id]; tiene = v !== undefined && v !== "";
+      real = tiene ? redondear2(parseMonto(v)) : null;
+    }
+    return { c, app, ult, movApp, modo: m, tiene, real, dif: tiene ? redondear2(real - app) : 0 };
   });
   const controladas = filas.filter(f => f.tiene);
   const conDif = controladas.filter(f => f.dif !== 0);
@@ -13448,7 +13466,8 @@ function ModalCierreDia({ fecha, cfg, movs, cierreAnterior, showToast, onClose }
       }
       await setDoc(doc(db, "cajaCierres", fecha), {
         fecha, nota: nota.trim(), creadoEn: ahora, difARS: redondear2(difARS),
-        cajas: controladas.map(f => ({ cuenta: f.c.id, nombre: f.c.nombre, moneda: f.c.moneda, app: f.app, contado: f.real, dif: f.dif })),
+        cajas: controladas.map(f => ({ cuenta: f.c.id, nombre: f.c.nombre, moneda: f.c.moneda, app: f.app, contado: f.real, dif: f.dif,
+          ...(f.modo === "suma" ? { desdeCierre: f.ult.fecha, saldoCierreAnterior: f.ult.monto, sumado: redondear2(f.real - f.ult.monto) } : {}) })),
         cerrados: (cierreAnterior?.cerrados || 0) + 1,
       });
       showToast(conDif.length ? `Día cerrado · se registraron ${conDif.length} ajuste${conDif.length>1?"s":""}` : "Día cerrado: todo coincide ✅");
@@ -13482,17 +13501,42 @@ function ModalCierreDia({ fecha, cfg, movs, cierreAnterior, showToast, onClose }
                 <div style={{ fontWeight:700, color:"#1a2340" }}>{f.c.icono} {f.c.nombre}</div>
                 <span style={{ background:e.bg, color:e.col, borderRadius:20, padding:"3px 10px", fontSize:12, fontWeight:700, whiteSpace:"nowrap" }}>{e.txt}</span>
               </div>
+              {f.ult && (
+                <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", gap:8, flexWrap:"wrap", background:"#f3f6fb", borderRadius:8, padding:"6px 10px", marginBottom:8, fontSize:12, color:"#4a5568" }} data-ultimo-cierre>
+                  <span>🌙 Último cierre ({DIAS_CORTOS[diaSemana(f.ult.fecha)]} {fmtFecha(f.ult.fecha).slice(0,5)}): <b style={{ color:"#1a2340" }}>{fmtMoneda(f.ult.monto, f.c.moneda)}</b>
+                    <span style={{ color:"#a09080" }}> · la app cargó {f.movApp >= 0 ? "+" : "−"}{fmtMoneda(Math.abs(f.movApp), f.c.moneda)} desde entonces</span></span>
+                  <div style={{ display:"flex", gap:4 }}>
+                    {[["final","Valor final"],["suma","Sumar al cierre"]].map(([id, l]) => (
+                      <button key={id} type="button" onClick={() => setModo(x => ({ ...x, [f.c.id]: id }))}
+                        style={{ padding:"3px 10px", borderRadius:14, fontSize:11, fontWeight:700, cursor:"pointer",
+                          border:`1.5px solid ${f.modo===id ? "#1a2340" : "var(--c-border)"}`, background: f.modo===id ? "#1a2340" : "#fff", color: f.modo===id ? "#fff" : "#4a5568" }}>{l}</button>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr auto", gap:8, alignItems:"end" }}>
                 <div>
                   <div style={{ fontSize:11, color:"#a09080", fontWeight:600, marginBottom:4 }}>SEGÚN LA APP</div>
                   <div style={{ fontSize:17, fontWeight:800, color:"#4a5568", padding:"9px 0" }}>{fmtMoneda(f.app, f.c.moneda)}</div>
                 </div>
-                <div>
-                  <div style={{ fontSize:11, color:"#a09080", fontWeight:600, marginBottom:4 }}>{esCajaEfectivo(f.c) ? "LO QUE CONTASTE" : "SALDO REAL"}</div>
-                  <input inputMode="decimal" value={contado[f.c.id] ?? ""} onChange={e => setContado(x => ({ ...x, [f.c.id]: e.target.value }))}
-                    placeholder={f.c.moneda === "USD" ? "US$" : "$"} style={{ ...cajaInp, fontSize:17, fontWeight:700 }}/>
-                </div>
-                <button type="button" onClick={() => setContado(x => ({ ...x, [f.c.id]: String(f.app).replace(".", ",") }))} title="Coincide con la app"
+                {f.modo === "suma" ? (
+                  <div>
+                    <div style={{ fontSize:11, color:"#a09080", fontWeight:600, marginBottom:4 }}>ENTRÓ DESDE EL CIERRE</div>
+                    <input inputMode="decimal" value={sumas[f.c.id] ?? ""} onChange={e => setSumas(x => ({ ...x, [f.c.id]: e.target.value }))} aria-label={`Sumar ${f.c.nombre}`}
+                      placeholder="+ $ (si salió, con −)" style={{ ...cajaInp, fontSize:17, fontWeight:700 }}/>
+                    {f.tiene && <div style={{ fontSize:12, color:"#1a2340", marginTop:3 }} data-suma-final>= <b>{fmtMoneda(f.real, f.c.moneda)}</b></div>}
+                  </div>
+                ) : (
+                  <div>
+                    <div style={{ fontSize:11, color:"#a09080", fontWeight:600, marginBottom:4 }}>{esCajaEfectivo(f.c) ? "LO QUE CONTASTE" : "SALDO REAL"}</div>
+                    <input inputMode="decimal" value={contado[f.c.id] ?? ""} onChange={e => setContado(x => ({ ...x, [f.c.id]: e.target.value }))} aria-label={`Saldo ${f.c.nombre}`}
+                      placeholder={f.c.moneda === "USD" ? "US$" : "$"} style={{ ...cajaInp, fontSize:17, fontWeight:700 }}/>
+                  </div>
+                )}
+                <button type="button" title="Coincide con la app"
+                  onClick={() => f.modo === "suma"
+                    ? setSumas(x => ({ ...x, [f.c.id]: String(redondear2(f.app - f.ult.monto)).replace(".", ",") }))
+                    : setContado(x => ({ ...x, [f.c.id]: String(f.app).replace(".", ",") }))}
                   style={{ background:"#e8f5e9", color:"#2e7d32", border:"1.5px solid #a5d6a7", borderRadius:8, padding:"10px 10px", fontWeight:700, cursor:"pointer", fontSize:13, whiteSpace:"nowrap" }}>✓ Igual</button>
               </div>
             </div>
