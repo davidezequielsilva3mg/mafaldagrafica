@@ -5219,13 +5219,14 @@ function PlotterView({ showToast }) {
       {registros.length>1 && (
         <div style={{ background:"#fff", borderRadius:14, boxShadow:"0 2px 14px rgba(var(--c-pri-rgb),.07)", padding:"22px 24px", marginBottom:20 }}>
           <div style={{ fontWeight:700, fontSize:15, color:"#1a2340", marginBottom:16 }}>📈 Crecimiento acumulado histórico</div>
-          <div style={{ display:"flex", alignItems:"flex-end", gap:4, height:120 }}>
+          <div style={{ display:"flex", alignItems:"flex-end", gap:4, height:150 }}>
             {acumulado.map((r,i)=>{
-              const h = Math.max((r.acum/acumulado[acumulado.length-1].acum)*100,4);
+              // Alto en píxeles (un % no funciona acá: la columna no tiene alto propio y todas quedaban en el mínimo)
+              const h = Math.max((r.acum/(acumulado[acumulado.length-1].acum||1))*120, 4);
               return (
-                <div key={i} style={{ flex:1, display:"flex", flexDirection:"column", alignItems:"center", gap:3 }}>
+                <div key={i} style={{ flex:1, display:"flex", flexDirection:"column", alignItems:"center", gap:3 }} title={`${MESES[r.mes]} ${r.anio}: ${Math.round(r.acum).toLocaleString("es-AR")} m² acumulados`}>
                   <div style={{ width:"100%", borderRadius:"3px 3px 0 0", background:"#1a2340",
-                    height:`${h}%`, minHeight:4, transition:"height .4s" }}/>
+                    height:h, minHeight:4, transition:"height .4s" }}/>
                   <div style={{ fontSize:9, color:"#a09080", textAlign:"center", lineHeight:1.2 }}>
                     {MESES[r.mes]}<br/>{r.anio}
                   </div>
@@ -11956,6 +11957,84 @@ function MensajeDeudaModal({ cl, saldo, desde, items, anterior, empresa, onClose
   );
 }
 
+// Historial de ventas por caja (sin pedido) de un cliente
+function HistorialVentasCliente({ cl }) {
+  const [ventas, setVentas] = useState([]);
+  const [abierta, setAbierta] = useState(null);
+  useEffect(() => onSnapshot(query(collection(db, "ventas"), where("clienteId", "==", cl.fireId)),
+    s => setVentas(s.docs.map(d => ({ ...d.data(), fireId:d.id }))), () => {}), [cl.fireId]);
+  const lista = ventas.filter(v => v.clienteId === cl.fireId && v.origen !== "pedido")
+    .sort((a, b) => (b.fecha||"").localeCompare(a.fecha||"") || (b.creadoEn||"").localeCompare(a.creadoEn||""));
+  const total = lista.reduce((s, v) => s + (parseFloat(v.total)||0), 0);
+  const th = { padding:"10px 16px", textAlign:"left", fontSize:11, fontWeight:700, color:"#a09080", textTransform:"uppercase", letterSpacing:".6px", borderBottom:"1px solid var(--c-row2)" };
+  return (
+    <div style={{ background:"#fff", borderRadius:14, boxShadow:"0 2px 14px rgba(var(--c-pri-rgb),.07)", overflow:"hidden", marginTop:20 }} data-hist-ventas>
+      <div style={{ padding:"16px 20px", borderBottom:"1px solid var(--c-row2)", display:"flex", justifyContent:"space-between", alignItems:"center", gap:10, flexWrap:"wrap" }}>
+        <div style={{ fontFamily:"'DM Sans',sans-serif", fontSize:18, fontWeight:700, color:"#1a2340" }}>🛒 Historial de Ventas ({lista.length})</div>
+        {lista.length > 0 && <div style={{ fontSize:13, color:"#4a5568" }}>Total comprado: <b style={{ color:"#1a2340" }}>${total.toLocaleString("es-AR")}</b></div>}
+      </div>
+      {lista.length === 0 ? (
+        <div style={{ padding:"32px", textAlign:"center", color:"#a09080", fontSize:14 }}>Sin ventas por caja registradas</div>
+      ) : (
+        <div style={{ overflowX:"auto" }}>
+          <table style={{ width:"100%", borderCollapse:"collapse", fontSize:13 }}>
+            <thead><tr style={{ background:"var(--c-softer)" }}>
+              {["","Venta","Fecha","Productos","Pago","Total"].map(h => <th key={h} style={th}>{h}</th>)}
+            </tr></thead>
+            <tbody>
+              {lista.map(v => {
+                const ab = abierta === v.fireId, items = v.items || [];
+                const resumen = items.map(it => `${fmtN(parseFloat(it.cantidad)||1)} × ${it.nombre||"—"}`).join(", ");
+                return (
+                  <Fragment key={v.fireId}>
+                    <tr onClick={() => setAbierta(ab ? null : v.fireId)} title="Ver el detalle de la venta"
+                      style={{ borderBottom: ab ? "none" : "1px solid var(--c-row)", cursor:"pointer", background: ab ? "var(--c-softer)" : "transparent" }}>
+                      <td style={{ padding:"11px 0 11px 16px", width:18, color:"var(--c-pri)", fontSize:12 }}>{ab ? "▼" : "▶"}</td>
+                      <td style={{ padding:"11px 16px", fontWeight:700, color:"#1a2340", whiteSpace:"nowrap" }}>X-{String(v.numero||0).padStart(5,"0")}
+                        {v.origen === "presupuesto" && <div style={{ fontSize:10, color:"#a09080", fontWeight:600 }}>de presupuesto</div>}</td>
+                      <td style={{ padding:"11px 16px", color:"#4a5568", whiteSpace:"nowrap" }}>{fmtFecha(v.fecha)}</td>
+                      <td style={{ padding:"11px 16px", color:"#4a5568", maxWidth:320, overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{resumen || "—"}</td>
+                      <td style={{ padding:"11px 16px", whiteSpace:"nowrap" }}>
+                        <span style={{ fontSize:12, fontWeight:700, color: v.metodoPago === "Cuenta Corriente" ? "#e65100" : "#4a5568" }}>{labelMetodo(v.metodoPago)}</span></td>
+                      <td style={{ padding:"11px 16px", fontWeight:700, whiteSpace:"nowrap" }}>${(parseFloat(v.total)||0).toLocaleString("es-AR")}</td>
+                    </tr>
+                    {ab && (
+                      <tr style={{ borderBottom:"1px solid var(--c-row)", background:"var(--c-softer)" }}>
+                        <td colSpan={6} style={{ padding:"0 16px 14px 34px" }} data-detalle-venta>
+                          <div style={{ background:"#fff", border:"1px solid var(--c-border)", borderRadius:8, overflowX:"auto" }}>
+                            <table style={{ width:"100%", borderCollapse:"collapse", fontSize:12 }}>
+                              <thead><tr>{["Cant.","Producto","Precio unit.","Subtotal"].map(h => (
+                                <th key={h} style={{ padding:"6px 10px", textAlign:"left", fontSize:10, fontWeight:700, color:"#a09080", textTransform:"uppercase", borderBottom:"1px solid var(--c-row2)" }}>{h}</th>
+                              ))}</tr></thead>
+                              <tbody>
+                                {items.map((it, i) => {
+                                  const c = parseFloat(it.cantidad)||1, pr = parseFloat(it.precio)||0;
+                                  return (
+                                    <tr key={i} style={{ borderBottom: i < items.length - 1 ? "1px solid var(--c-row)" : "none" }}>
+                                      <td style={{ padding:"6px 10px", fontWeight:700 }}>{fmtN(c)}</td>
+                                      <td style={{ padding:"6px 10px", color:"#1a2340" }}>{it.nombre || "—"}</td>
+                                      <td style={{ padding:"6px 10px", whiteSpace:"nowrap" }}>${pr.toLocaleString("es-AR")}</td>
+                                      <td style={{ padding:"6px 10px", fontWeight:700, whiteSpace:"nowrap" }}>${(Math.round(c * pr * 100) / 100).toLocaleString("es-AR")}</td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function CuentaCorrienteCliente({ cl, pedidos, empresa }) {
   const [msgDeuda, setMsgDeuda] = useState(false);
   const [movs, setMovs] = useState([]);
@@ -12228,6 +12307,9 @@ function ClientesView({ clientes, pedidos, setView, setFormData, setEditingClien
             </table>
           )}
         </div>
+
+        {/* Historial de ventas por caja (sin pedido) */}
+        <HistorialVentasCliente cl={cl}/>
 
         <div style={{ marginTop:16, display:"flex", justifyContent:"flex-end" }}>
           <button onClick={() => handleDelete(cl)} style={{ background:"transparent", border:"1.5px solid #ef5350", color:"#ef5350", padding:"8px 16px", borderRadius:8, fontSize:13, fontWeight:600, cursor:"pointer" }}>🗑 Eliminar cliente</button>
@@ -12885,6 +12967,11 @@ function CajaDiariaView({ showToast }) {
             style={{ padding:"8px 16px", borderRadius:20, fontSize:13, fontWeight:600, cursor:"pointer", border:"none", fontFamily:"'DM Sans',sans-serif",
               background: vista===id ? "#1a2340" : "#fff", color: vista===id ? "#fff" : "#4a5568", boxShadow:"0 1px 6px rgba(var(--c-pri-rgb),.07)" }}>{lbl}</button>
         ))}
+        {cargado && (
+          <button onClick={async () => { try { const n = await exportarCajaExcel({ movs, cfg, cierres, saldos }); showToast(`Excel descargado · ${n} movimientos ✅`); } catch(e) { console.error(e); showToast("No se pudo armar el Excel", "error"); } }}
+            title="Bajá todos los movimientos, el resumen por mes, saldos y cierres en un Excel"
+            style={{ marginLeft:"auto", padding:"8px 16px", borderRadius:20, fontSize:13, fontWeight:700, cursor:"pointer", border:"1.5px solid #2e7d32", background:"#fff", color:"#2e7d32", fontFamily:"'DM Sans',sans-serif" }}>📥 Descargar Excel</button>
+        )}
       </div>
 
       {!cargado && <div style={{ ...cajaCard, textAlign:"center", color:"#a09080" }}>Cargando caja…</div>}
@@ -13419,6 +13506,80 @@ const saldoAlCierre = (movs, cuentaId, fecha) =>
 const redondear2 = (n) => Math.round((parseFloat(n)||0) * 100) / 100;
 const DIAS_CORTOS = ["Dom","Lun","Mar","Mié","Jue","Vie","Sáb"];
 const diaSemana = (f) => { const [y,m,d] = f.split("-").map(Number); return new Date(y, m-1, d).getDay(); };
+
+// Descarga de todos los datos de la caja en Excel (para guardar o pasarle a una IA para que lo analice)
+async function exportarCajaExcel({ movs, cfg, cierres, saldos }) {
+  const XLSX = await import("https://cdn.sheetjs.com/xlsx-0.20.1/package/xlsx.mjs");
+  const cta = (id) => cfg.cuentas.find(c => c.id === id);
+  const nomCta = (id) => cta(id)?.nombre || id || "";
+  const monCta = (id) => cta(id)?.moneda === "USD" ? "USD" : "ARS";
+  const personales = new Set((cfg.catsEgreso||[]).filter(c => c.personal).map(c => c.nombre));
+  const TIPO = { ingreso:"Ingreso", egreso:"Egreso", transferencia:"Transferencia", ajuste:"Ajuste" };
+  const ORIGEN = { pedido:"Pedido", venta:"Venta", ctacte:"Pago cuenta corriente", cierre:"Cierre del día", gestor:"Importación gestor", compra:"Compra", impresora:"Impresora", sueldo:"Sueldos" };
+  const ord = [...movs].sort((a, b) => (a.fecha||"").localeCompare(b.fecha||"") || (a.creadoEn||"").localeCompare(b.creadoEn||""));
+  const hora = (m) => m.creadoEn ? new Date(m.creadoEn).toLocaleTimeString("es-AR", { hour:"2-digit", minute:"2-digit" }) : "";
+  const num = (v) => Math.round((parseFloat(v)||0) * 100) / 100;
+
+  // 1) Todos los movimientos
+  const hojaMovs = ord.map(m => {
+    const monto = num(m.monto);
+    const esDif = m.tipo === "ajuste" && m.origen !== "gestor";
+    return {
+      "Fecha": m.fecha || "", "Hora": hora(m), "Tipo": TIPO[m.tipo] || m.tipo || "",
+      "Caja": nomCta(m.cuenta), "Caja destino": m.tipo === "transferencia" ? nomCta(m.cuentaDestino) : "",
+      "Categoría": esDif ? CAT_DIF_CAJA : (m.categoria || ""), "Subcategoría": m.subcategoria || "",
+      "Monto": monto, "Moneda": monCta(m.cuenta),
+      "Monto destino": m.tipo === "transferencia" && m.montoDestino !== undefined && m.montoDestino !== "" ? num(m.montoDestino) : "",
+      "Gasto personal": m.tipo === "egreso" && personales.has(m.categoria) ? "Sí" : "",
+      "Origen": ORIGEN[m.origen] || (m.origen ? m.origen : "Manual"),
+      "Nota": m.nota || "",
+    };
+  });
+
+  // 2) Resumen por mes (en pesos; diferencias de caja incluidas; transferencias y saldos iniciales afuera)
+  const numeros = conDiferenciasDeCaja(movs).filter(m => monCta(m.cuenta) === "ARS");
+  const meses = {};
+  const porCat = {};
+  numeros.forEach(m => {
+    if (m.tipo !== "ingreso" && m.tipo !== "egreso") return;
+    const mes = (m.fecha||"").slice(0,7); if (!mes) return;
+    const r = meses[mes] = meses[mes] || { ing:0, egN:0, egP:0 };
+    const v = num(m.monto), pers = m.tipo === "egreso" && personales.has(m.categoria);
+    if (m.tipo === "ingreso") r.ing += v; else if (pers) r.egP += v; else r.egN += v;
+    const k = `${mes}|${m.tipo}|${m.categoria||"Sin categoría"}`;
+    porCat[k] = (porCat[k]||0) + v;
+  });
+  const hojaMeses = Object.keys(meses).sort().map(mes => {
+    const r = meses[mes];
+    return { "Mes": mes, "Ingresos": num(r.ing), "Egresos del negocio": num(r.egN), "Resultado del negocio": num(r.ing - r.egN),
+      "Gastos personales": num(r.egP), "Queda después de lo personal": num(r.ing - r.egN - r.egP) };
+  });
+  const hojaCats = Object.entries(porCat).sort(([a],[b]) => a.localeCompare(b)).map(([k, v]) => {
+    const [mes, tipo, cat] = k.split("|");
+    return { "Mes": mes, "Tipo": TIPO[tipo], "Categoría": cat, "Personal": personales.has(cat) ? "Sí" : "", "Monto": num(v) };
+  });
+
+  // 3) Saldos actuales y 4) cierres del día
+  const hojaSaldos = cfg.cuentas.map(c => ({ "Caja": c.nombre, "Moneda": c.moneda === "USD" ? "USD" : "ARS", "Saldo actual": num(saldos[c.id]) }));
+  const hojaCierres = [];
+  [...(cierres||[])].sort((a, b) => (a.fecha||"").localeCompare(b.fecha||"")).forEach(x => (x.cajas||[]).forEach(c => hojaCierres.push({
+    "Fecha": x.fecha, "Caja": c.nombre || nomCta(c.cuenta), "Moneda": c.moneda === "USD" ? "USD" : "ARS",
+    "Según la app": num(c.app), "Contado": num(c.contado), "Diferencia": num(c.dif), "Nota": x.nota || "" })));
+
+  const wb = XLSX.utils.book_new();
+  const agregar = (filas, nombre, anchos) => {
+    const ws = XLSX.utils.json_to_sheet(filas.length ? filas : [{ "Sin datos": "" }]);
+    if (anchos) ws["!cols"] = anchos.map(w => ({ wch: w }));
+    XLSX.utils.book_append_sheet(wb, ws, nombre);
+  };
+  agregar(hojaMovs, "Movimientos", [11,7,13,18,18,22,18,13,8,13,10,20,45]);
+  agregar(hojaMeses, "Resumen por mes", [9,14,18,20,17,26]);
+  agregar(hojaCats, "Por categoría", [9,9,26,9,14]);
+  agregar(hojaSaldos, "Saldos", [22,8,16]);
+  agregar(hojaCierres, "Cierres de caja", [11,20,8,14,14,12,40]);
+  XLSX.writeFile(wb, `Caja_${hoyISO()}.xlsx`);
+  return hojaMovs.length;
+}
 
 // Último cierre anterior a "fecha" en el que se contó esa caja
 function ultimoCierreDe(cierres, cuentaId, fecha) {
