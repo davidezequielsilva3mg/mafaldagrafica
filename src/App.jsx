@@ -10817,7 +10817,7 @@ function InsumosView({ setView, showToast }) {
     <div>
       {/* Tabs */}
       <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:20, flexWrap:"wrap" }}>
-        {[["materias","🧪 Materias primas", null], ["productos","🏷️ Productos", insumos.filter(x => !esServicio(x)).length], ["servicios","🛠️ Servicios", insumos.filter(esServicio).length]].map(([id, l, n]) => (
+        {[["materias","🧪 Materias primas", null], ["nuevo","🆕 Precios (nuevo)", null], ["productos","🏷️ Productos", insumos.filter(x => !esServicio(x)).length], ["servicios","🛠️ Servicios", insumos.filter(esServicio).length]].map(([id, l, n]) => (
           <button key={id} onClick={() => { setTabActiva(id); setFiltroTipo("todos"); setFiltroCat("Todas"); }}
             style={{ padding:"9px 20px", borderRadius:20, fontSize:14, fontWeight:600, cursor:"pointer", border:"none", fontFamily:"'DM Sans',sans-serif",
               background:tabActiva===id?(id==="materias"?"#1a2340":"var(--c-pri)"):"#fff", color:tabActiva===id?"#fff":"#4a5568",
@@ -10831,7 +10831,10 @@ function InsumosView({ setView, showToast }) {
       {/* ── TAB MATERIAS PRIMAS ── */}
       {tabActiva==="materias" && <MateriasPrimasView showToast={showToast}/>}
 
-      {tabActiva!=="materias" && (
+      {/* ── TAB PRECIOS (NUEVO) · etapa 1: materias primas + impresoras ── */}
+      {tabActiva==="nuevo" && <PreciosV2 showToast={showToast} onCambioCosto={recalcularArticulos}/>}
+
+      {tabActiva!=="materias" && tabActiva!=="nuevo" && (
       <div>
 
       {/* Header productos */}
@@ -11126,6 +11129,699 @@ function InsumosView({ setView, showToast }) {
 }
 
 // ── Componente: Materias Primas ───────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════════════
+// PRECIOS v2 · ETAPA 1 — Materias primas (con tintas) + fórmula de cada impresora
+// Diseño: proyecto "mafalda" → claude/precios-diseno-acordado.md
+//
+// Se pega dentro de App.jsx (usa los imports y helpers que ya están ahí:
+// db, collection, doc, onSnapshot, addDoc, updateDoc, setDoc, deleteDoc, getDoc,
+// useColeccion, nomProveedor, KONICA_ID, ProdModal, prodInp, prodLbl, prodCard,
+// prodTh, prodTd, btnPri, btnDel, $ar, $n, fmtN, normTxt, hoyISO, fmtFecha, costoUsoMateria, unidadUsoMateria).
+//
+// Datos:
+//   materiasPrimas (la misma colección; no se borra ni se pisa ningún campo viejo)
+//     + tipoMP: "material" | "tinta" | "otro"   (si no está, se deduce del nombre)
+//   formulasImpresion/{impresoraId}   (id = el de la colección impresoras, o KONICA_ID)
+//     { nombre, unidad: "hoja"|"m2"|"copia",
+//       tintas: [{ id, materiaId, cant }],              ← el juego de tintas (cant = botellas/cartuchos)
+//       modos:  [{ id, nombre, rinde, usa:[tintaId], rindeTinta:{ [tintaId]: n } }],
+//       extra,                                           ← otros costos por impresión (cabezal, service…)
+//       actualizado }
+//     Costo por impresión de un modo = Σ (precio de la tinta × cant ÷ rinde) + extra
+//   config/precios { umbralGanancia }  → aviso de ganancia baja (por defecto 50%)
+//   Precios por proveedor: se leen de "compras" (renglones con materiaId). Compras no cambia.
+// ═══════════════════════════════════════════════════════════════════════════
+
+const TIPOS_MP = [
+  { id:"material", label:"📄 Material",       corto:"Material", bg:"#e3f2fd", color:"#1565c0" },
+  { id:"tinta",    label:"💧 Tinta / toner",  corto:"Tinta",    bg:"#f3e5f5", color:"#6a1b9a" },
+  { id:"otro",     label:"📦 Otro",           corto:"Otro",     bg:"#eceff1", color:"#546e7a" },
+];
+const pareceTinta = (m) => m?.categoriaKey === "tinta_plotter" || m?.cotizador === "tinta"
+  || /\b(tinta|tintas|toner|toners|cartucho|cartuchos)\b/.test(normTxt(m?.nombre));
+const tipoMP = (m) => m?.tipoMP || (pareceTinta(m) ? "tinta" : "material");
+const tipoMPInfo = (m) => TIPOS_MP.find(t => t.id === tipoMP(m)) || TIPOS_MP[0];
+const UNIDADES_COMPRA = ["unidad","botella","cartucho","toner","rollo","resma","paquete","caja","plancha","placa","metro","m²","litro","kg"];
+const UNIDADES_USO_V2 = ["hojas","m²","metros","ml","g","unidades"];
+const nuevoIdPP = () => Math.random().toString(36).slice(2, 9);
+const numPP = (v) => { const n = parseFloat(String(v ?? "").replace(",", ".")); return isFinite(n) ? n : 0; };
+
+// Último precio de cada proveedor, sacado de las compras (más barato primero)
+function preciosPorProveedor(materiaId, compras) {
+  const porProv = {};
+  for (const c of compras || []) for (const it of (c.items || [])) {
+    if (!materiaId || it.materiaId !== materiaId || !(parseFloat(it.cantidad) > 0)) continue;
+    const prov = c.proveedorNombre || "Sin proveedor";
+    const precio = (parseFloat(it.total) || 0) / parseFloat(it.cantidad);
+    const ant = porProv[prov];
+    if (!ant || (c.fecha || "") >= ant.fecha) porProv[prov] = { proveedor: prov, precio, fecha: c.fecha || "" };
+  }
+  return Object.values(porProv).sort((a, b) => a.precio - b.precio);
+}
+
+// ── Fórmula de impresión ───────────────────────────────────────────────────
+const UNIDADES_IMP_V2 = [
+  { id:"hoja",  label:"Hoja / carilla", corto:"hoja",  pl:"hojas" },
+  { id:"m2",    label:"m²",             corto:"m²",    pl:"m²" },
+  { id:"copia", label:"Copia (clic)",   corto:"copia", pl:"copias" },
+];
+const uniImp = (f) => UNIDADES_IMP_V2.find(u => u.id === f?.unidad) || UNIDADES_IMP_V2[0];
+
+// Las tintas se cuentan por unidad de compra (botella, cartucho, toner), no por ml
+function calcModo(formula, modo, materias) {
+  const usa = new Set(modo?.usa || []);
+  const filas = (formula?.tintas || []).filter(t => usa.has(t.id)).map(t => {
+    const m = (materias || []).find(x => x.fireId === t.materiaId);
+    const cant = numPP(t.cant) || 1;
+    const precio = m ? (parseFloat(m.precioCosto) || 0) * cant : 0;
+    const propio = numPP(modo?.rindeTinta?.[t.id]);
+    const rinde = propio > 0 ? propio : numPP(modo?.rinde);
+    return { id:t.id, m, cant, precio, rinde, porImp: rinde > 0 ? precio / rinde : 0 };
+  });
+  const extra = numPP(formula?.extra);
+  const tintas = filas.reduce((s, f) => s + f.porImp, 0);
+  const problemas = [];
+  if (!filas.length) problemas.push("no tiene tintas elegidas");
+  filas.forEach(f => {
+    if (!f.m) problemas.push("hay una tinta sin elegir");
+    else if (!(f.precio > 0)) problemas.push(`"${f.m.nombre}" no tiene precio`);
+    if (!(f.rinde > 0)) problemas.push("falta el rendimiento");
+  });
+  return { filas, tintas, extra, costo: tintas + extra, problemas: [...new Set(problemas)] };
+}
+
+// Caché global (como COSTEOS) para que la Etapa 2 (productos) lea el costo por impresión
+const FORMULAS = {};
+function useFormulasImpresion() {
+  const [st, setSt] = useState({ map:{ ...FORMULAS }, cargado:false });
+  useEffect(() => onSnapshot(collection(db, "formulasImpresion"), snap => {
+    Object.keys(FORMULAS).forEach(k => delete FORMULAS[k]);
+    snap.docs.forEach(d => { FORMULAS[d.id] = d.data(); });
+    setSt({ map:{ ...FORMULAS }, cargado:true });
+  }, () => setSt(s => ({ ...s, cargado:true }))), []);
+  return st;
+}
+function costoImpresionV2(impId, modoId, materias) {
+  const f = FORMULAS[impId], m = f?.modos?.find(x => x.id === modoId);
+  return m ? calcModo(f, m, materias).costo : 0;
+}
+
+// ── Configuración de precios (umbral del aviso de ganancia baja) ───────────
+const CONFIG_PRECIOS = { umbralGanancia: 50 };
+function useConfigPrecios() {
+  const [c, setC] = useState({ ...CONFIG_PRECIOS });
+  useEffect(() => onSnapshot(doc(db, "config", "precios"), s => {
+    const d = s.exists() ? s.data() : {};
+    const n = { umbralGanancia: d.umbralGanancia ?? 50 };
+    Object.assign(CONFIG_PRECIOS, n); setC(n);
+  }, () => {}), []);
+  return c;
+}
+function AjustesPreciosV2({ showToast }) {
+  const cfg = useConfigPrecios();
+  const [v, setV] = useState("");
+  useEffect(() => { setV(String(cfg.umbralGanancia)); }, [cfg.umbralGanancia]);
+  const guardar = async () => {
+    const n = numPP(v);
+    if (!(n >= 0)) { showToast("Poné un porcentaje válido", "error"); return; }
+    await setDoc(doc(db, "config", "precios"), { umbralGanancia: n }, { merge:true });
+    showToast("Ajuste guardado ✅");
+  };
+  return (
+    <div style={{ ...prodCard, padding:"18px 20px", maxWidth:520 }}>
+      <div style={{ fontWeight:700, fontSize:16, color:"#1a2340", marginBottom:4 }}>⚠️ Aviso de ganancia baja</div>
+      <div style={{ fontSize:13, color:"#718096", marginBottom:12 }}>Los productos cuya ganancia quede por debajo de este % se marcan en rojo en la lista de precios.</div>
+      <div style={{ display:"flex", gap:10, alignItems:"center" }}>
+        <input type="number" inputMode="decimal" value={v} onChange={e => setV(e.target.value)} style={{ ...prodInp, width:110 }} aria-label="Porcentaje mínimo de ganancia"/>
+        <span style={{ fontWeight:700, color:"#4a5568" }}>%</span>
+        <button onClick={guardar} style={btnPri()}>💾 Guardar</button>
+      </div>
+    </div>
+  );
+}
+
+// Chips simples
+const chipPP = (bg, color) => ({ background:bg, color, padding:"2px 9px", borderRadius:20, fontSize:11, fontWeight:700, whiteSpace:"nowrap", display:"inline-block" });
+const btnSecPP = { background:"#fff", border:"1.5px solid var(--c-border)", color:"#4a5568", padding:"8px 14px", borderRadius:8, fontSize:13, fontWeight:700, cursor:"pointer", whiteSpace:"nowrap" };
+
+// ═══ MATERIAS PRIMAS ═══════════════════════════════════════════════════════
+// onCambioCosto: en App.jsx pasarle recalcularArticulos (para que los productos viejos se sigan recalculando)
+function MateriasPrimasV2({ showToast, onCambioCosto }) {
+  const [materias, cargando] = useColeccion("materiasPrimas");
+  const [compras] = useColeccion("compras");
+  const [impresoras] = useColeccion("impresoras");
+  const { map: formulas } = useFormulasImpresion();
+  const [busq, setBusq] = useState("");
+  const [filtro, setFiltro] = useState("todas");
+  const [modal, setModal] = useState(null);
+
+  const nombreImp = (id) => id === KONICA_ID ? "Konica" : (impresoras.find(i => i.fireId === id)?.nombre || formulas[id]?.nombre || "Impresora");
+  const usoEnImpresoras = (mid) => Object.entries(formulas).filter(([, f]) => (f.tintas || []).some(t => t.materiaId === mid)).map(([id]) => nombreImp(id));
+
+  const palabras = normTxt(busq).split(" ").filter(Boolean);
+  const lista = materias
+    .filter(m => filtro === "todas" || tipoMP(m) === filtro)
+    .filter(m => { const t = normTxt(`${m.nombre} ${m.descripcion || ""} ${m.proveedor || ""}`); return palabras.every(p => t.includes(p)); })
+    .sort((a, b) => (a.nombre || "").localeCompare(b.nombre || ""));
+  const cuenta = (id) => materias.filter(m => tipoMP(m) === id).length;
+
+  const eliminar = async (m) => {
+    const usos = usoEnImpresoras(m.fireId);
+    if (usos.length) { showToast(`No se puede borrar: la usa ${usos.join(", ")}. Sacala primero de esa impresora.`, "error"); return; }
+    if (!window.confirm(`¿Eliminar "${m.nombre}"?`)) return;
+    await deleteDoc(doc(db, "materiasPrimas", m.fireId));
+    showToast("Materia prima eliminada", "error");
+  };
+
+  return (
+    <div>
+      {modal && <ModalMateriaV2 materia={modal.fireId ? modal : null} inicial={modal.fireId ? null : modal} compras={compras}
+        onClose={() => setModal(null)} showToast={showToast} onCambioCosto={onCambioCosto}/>}
+
+      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", gap:10, flexWrap:"wrap", marginBottom:14 }}>
+        <div style={{ display:"flex", gap:6, flexWrap:"wrap" }}>
+          {[{ id:"todas", corto:"Todas" }, ...TIPOS_MP].map(t => {
+            const act = filtro === t.id;
+            return <button key={t.id} onClick={() => setFiltro(t.id)} style={{ padding:"7px 13px", borderRadius:20, fontSize:13, fontWeight:700, cursor:"pointer",
+              border:`1.5px solid ${act ? "var(--c-pri)" : "var(--c-border)"}`, background: act ? "var(--c-soft)" : "#fff", color: act ? "var(--c-pri)" : "#4a5568" }}>
+              {t.label || t.corto} <span style={{ opacity:.6 }}>{t.id === "todas" ? materias.length : cuenta(t.id)}</span></button>;
+          })}
+        </div>
+        <button onClick={() => setModal(filtro === "tinta" ? { tipoMP:"tinta" } : {})} style={btnPri("#1a2340")}>➕ Nueva materia prima</button>
+      </div>
+
+      <div style={{ position:"relative", marginBottom:14 }}>
+        <span style={{ position:"absolute", left:11, top:"50%", transform:"translateY(-50%)" }}>🔍</span>
+        <input value={busq} onChange={e => setBusq(e.target.value)} placeholder="Buscar por nombre, descripción o proveedor…" style={{ ...prodInp, paddingLeft:34 }} aria-label="Buscar materia prima"/>
+      </div>
+
+      {cargando ? <div style={{ ...prodCard, padding:30, textAlign:"center", color:"#a09080" }}>Cargando…</div>
+      : !lista.length ? (
+        <div style={{ ...prodCard, padding:"44px 20px", textAlign:"center" }}>
+          <div style={{ fontSize:36, marginBottom:10 }}>🧪</div>
+          <div style={{ fontWeight:700, fontSize:16, color:"#1a2340" }}>{materias.length ? "Sin resultados" : "Todavía no hay materias primas"}</div>
+          {filtro === "tinta" && <div style={{ fontSize:13, color:"#718096", marginTop:6 }}>Cargá cada tinta o toner con el precio de una botella/cartucho. El rendimiento se pone en la impresora.</div>}
+        </div>
+      ) : (
+        <div style={{ ...prodCard, overflowX:"auto" }}>
+          <table style={{ width:"100%", borderCollapse:"collapse", minWidth:760 }}>
+            <thead><tr>{["Materia prima","Tipo","Precio de compra","Rinde","Costo de uso","Proveedores",""].map(h => <th key={h} style={prodTh}>{h}</th>)}</tr></thead>
+            <tbody>
+              {lista.map(m => {
+                const ti = tipoMPInfo(m), rinde = parseFloat(m.rendimiento) > 0;
+                const provs = preciosPorProveedor(m.fireId, compras);
+                const usos = tipoMP(m) === "tinta" ? usoEnImpresoras(m.fireId) : [];
+                return (
+                  <tr key={m.fireId}>
+                    <td style={{ ...prodTd, fontWeight:700, color:"#1a2340" }}>{m.nombre}
+                      {m.descripcion && <div style={{ fontSize:11, color:"#a09080", fontWeight:400 }}>{m.descripcion}</div>}
+                      {usos.length > 0 && <div style={{ fontSize:11, color:"#6a1b9a", fontWeight:600 }}>🖨️ {usos.join(" · ")}</div>}
+                    </td>
+                    <td style={prodTd}><span style={chipPP(ti.bg, ti.color)}>{ti.corto}</span></td>
+                    <td style={{ ...prodTd, whiteSpace:"nowrap" }}><b style={{ color:"#1a2340" }}>{$ar(m.precioCosto)}</b> <span style={{ color:"#a09080" }}>/ {m.unidad || "unidad"}</span>
+                      {m.costoFecha && <div style={{ fontSize:10, color:"#a09080" }}>{m.origenCosto === "compra" ? "🛒 " : "✏️ "}{fmtFecha(m.costoFecha)}</div>}
+                    </td>
+                    <td style={{ ...prodTd, whiteSpace:"nowrap" }}>{rinde ? `${fmtN(m.rendimiento)} ${unidadUsoMateria(m)}` : <span style={{ color:"#c0b0a0" }}>—</span>}</td>
+                    <td style={{ ...prodTd, whiteSpace:"nowrap", fontWeight:700, color:"#1565c0" }}>{rinde ? `${$n(costoUsoMateria(m))} / ${unidadUsoMateria(m).replace(/s$/, "")}` : <span style={{ color:"#c0b0a0", fontWeight:400 }}>—</span>}</td>
+                    <td style={{ ...prodTd, fontSize:12 }}>
+                      {provs.length ? <>
+                        <div><b>{provs[0].proveedor}</b> {$ar(provs[0].precio)}{provs.length > 1 && <span style={{ color:"#2e7d32", fontWeight:700 }}> · más barato</span>}</div>
+                        {provs.length > 1 && <div style={{ color:"#a09080" }}>+{provs.length - 1} proveedor{provs.length > 2 ? "es" : ""}</div>}
+                      </> : (m.proveedor ? <span style={{ color:"#4a5568" }}>{m.proveedor}</span> : <span style={{ color:"#c0b0a0" }}>—</span>)}
+                    </td>
+                    <td style={{ ...prodTd, whiteSpace:"nowrap", textAlign:"right" }}>
+                      <button onClick={() => setModal(m)} style={{ background:"var(--c-soft)", border:"1.5px solid var(--c-pri)", color:"var(--c-pri)", padding:"4px 8px", borderRadius:6, fontSize:12, cursor:"pointer", marginRight:6 }} aria-label={`Editar ${m.nombre}`}>✏️</button>
+                      <button onClick={() => eliminar(m)} style={btnDel} aria-label={`Eliminar ${m.nombre}`}>🗑</button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// materia: la que se edita (o null) · inicial: valores para una nueva · onCreada(id): para crear desde una impresora
+function ModalMateriaV2({ materia, inicial, compras = [], onClose, showToast, onCambioCosto, onCreada }) {
+  const [proveedores] = useColeccion("proveedores");
+  const base = materia || inicial || {};
+  const [f, setF] = useState({
+    nombre: base.nombre || "", descripcion: base.descripcion || "", tipoMP: tipoMP(base),
+    unidad: base.unidad || (tipoMP(base) === "tinta" ? "botella" : "unidad"), precioCosto: base.precioCosto ?? "",
+    porPartes: parseFloat(base.rendimiento) > 0, rendimiento: parseFloat(base.rendimiento) > 0 ? base.rendimiento : "",
+    unidadUso: base.unidadUso || "hojas", proveedorId: base.proveedorId || "", ancho:"", largo:"",
+  });
+  const [guardando, setGuardando] = useState(false);
+  const set = (k, v) => setF(x => ({ ...x, [k]: v }));
+  const provs = preciosPorProveedor(materia?.fireId, compras);
+  const costoUso = f.porPartes && numPP(f.rendimiento) > 0 ? numPP(f.precioCosto) / numPP(f.rendimiento) : null;
+  const unidadesCompra = [...new Set([...UNIDADES_COMPRA, f.unidad].filter(Boolean))];
+
+  const guardar = async () => {
+    if (!f.nombre.trim()) { showToast("Poné un nombre", "error"); return; }
+    if (f.porPartes && !(numPP(f.rendimiento) > 0)) { showToast("Poné cuánto rinde, o destildá “se usa por partes”", "error"); return; }
+    setGuardando(true);
+    try {
+      const prov = proveedores.find(p => p.fireId === f.proveedorId);
+      const precio = numPP(f.precioCosto);
+      // Solo los campos de esta ficha: los del Cotizador (categoriaKey, cotizador, medidas…) quedan como estaban
+      const data = { nombre: f.nombre.trim(), descripcion: f.descripcion.trim(), tipoMP: f.tipoMP, unidad: f.unidad, precioCosto: precio,
+        rendimiento: f.porPartes ? numPP(f.rendimiento) : 0, unidadUso: f.porPartes ? f.unidadUso : "",
+        proveedorId: f.proveedorId, proveedor: prov ? nomProveedor(prov) : (f.proveedorId ? "" : (materia?.proveedor || "")) };
+      const cambioCosto = !materia || precio !== (parseFloat(materia.precioCosto) || 0) || data.rendimiento !== (parseFloat(materia.rendimiento) || 0);
+      if (materia && precio !== (parseFloat(materia.precioCosto) || 0)) Object.assign(data, { costoFecha: hoyISO(), origenCosto:"manual" });
+      if (materia?.fireId) await updateDoc(doc(db, "materiasPrimas", materia.fireId), data);
+      else {
+        const ref = await addDoc(collection(db, "materiasPrimas"), { ...data, categoria:"", categoriaKey:"", costoFecha: hoyISO(), origenCosto:"manual", creadoEn: new Date().toISOString() });
+        onCreada && onCreada(ref.id);
+      }
+      if (cambioCosto && onCambioCosto) Promise.resolve(onCambioCosto()).catch(() => {});
+      showToast(materia ? "Materia prima actualizada ✅" : "Materia prima creada ✅");
+      onClose();
+    } catch (e) { console.error(e); showToast("Error al guardar", "error"); setGuardando(false); }
+  };
+
+  return (
+    <ProdModal titulo={materia ? "✏️ Editar materia prima" : "🧪 Nueva materia prima"} onClose={onClose} onGuardar={guardar} guardando={guardando} ancho={520}>
+      <div>
+        <label style={prodLbl}>Tipo</label>
+        <div style={{ display:"flex", gap:8, flexWrap:"wrap" }}>
+          {TIPOS_MP.map(t => { const act = f.tipoMP === t.id;
+            return <button key={t.id} type="button" onClick={() => setF(x => ({ ...x, tipoMP:t.id, ...(t.id === "tinta" && !materia && x.unidad === "unidad" ? { unidad:"botella" } : {}) }))}
+              style={{ flex:1, padding:"9px 8px", borderRadius:8, fontSize:13, fontWeight:700, cursor:"pointer", border:`2px solid ${act ? t.color : "var(--c-border)"}`, background: act ? t.bg : "#fff", color: act ? t.color : "#4a5568" }}>{t.label}</button>; })}
+        </div>
+      </div>
+      <div><label style={prodLbl}>Nombre *</label>
+        <input value={f.nombre} onChange={e => set("nombre", e.target.value)} placeholder={f.tipoMP === "tinta" ? "Ej: Tinta Epson 664 negra" : "Ej: Papel obra 80g A4"} style={prodInp} autoFocus aria-label="Nombre"/></div>
+      <div><label style={prodLbl}>Descripción (opcional)</label>
+        <input value={f.descripcion} onChange={e => set("descripcion", e.target.value)} placeholder="Ej: botella 70 ml · rollo 1,52 × 50 m" style={prodInp} aria-label="Descripción"/></div>
+
+      <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12 }}>
+        <div><label style={prodLbl}>Se compra por</label>
+          <select value={f.unidad} onChange={e => set("unidad", e.target.value)} style={{ ...prodInp, cursor:"pointer" }} aria-label="Unidad de compra">
+            {unidadesCompra.map(u => <option key={u} value={u}>{u}</option>)}
+          </select></div>
+        <div><label style={prodLbl}>Precio por {f.unidad} ($)</label>
+          <input type="number" inputMode="decimal" value={f.precioCosto} onChange={e => set("precioCosto", e.target.value)} placeholder="0" style={{ ...prodInp, fontWeight:700 }} aria-label="Precio de compra"/></div>
+      </div>
+
+      {f.tipoMP === "tinta" ? (
+        <div style={{ background:"#f3e5f5", borderRadius:8, padding:"10px 12px", fontSize:12, color:"#6a1b9a" }}>
+          💧 Para tintas alcanza con el precio de la {f.unidad}. Cuánto rinde se carga en cada impresora (según el modo: estándar, alta calidad, B/N…).
+        </div>
+      ) : (
+        <div style={{ background:"#f8f9fa", borderRadius:10, padding:"10px 12px" }}>
+          <label style={{ display:"flex", gap:8, alignItems:"center", fontSize:13, fontWeight:700, color:"#1a2340", cursor:"pointer" }}>
+            <input type="checkbox" checked={f.porPartes} onChange={e => set("porPartes", e.target.checked)}/> Se usa por partes (una resma trae hojas, un rollo trae m²…)
+          </label>
+          {f.porPartes && <>
+            <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, marginTop:10 }}>
+              <div><label style={prodLbl}>Cada {f.unidad} rinde</label>
+                <input type="number" inputMode="decimal" value={f.rendimiento} onChange={e => set("rendimiento", e.target.value)} placeholder="Ej: 500" style={prodInp} aria-label="Rendimiento"/></div>
+              <div><label style={prodLbl}>Unidad de uso</label>
+                <select value={f.unidadUso} onChange={e => set("unidadUso", e.target.value)} style={{ ...prodInp, cursor:"pointer" }} aria-label="Unidad de uso">
+                  {UNIDADES_USO_V2.map(u => <option key={u} value={u}>{u}</option>)}
+                </select></div>
+            </div>
+            {f.unidadUso === "m²" && (
+              <div style={{ display:"flex", gap:8, alignItems:"flex-end", marginTop:8, flexWrap:"wrap" }}>
+                <div style={{ fontSize:12, color:"#718096", width:"100%" }}>¿Es un rollo o plancha? Calculalo por medidas:</div>
+                <input type="number" inputMode="decimal" value={f.ancho} onChange={e => set("ancho", e.target.value)} placeholder="Ancho (m)" style={{ ...prodInp, width:110 }} aria-label="Ancho en metros"/>
+                <span style={{ paddingBottom:10 }}>×</span>
+                <input type="number" inputMode="decimal" value={f.largo} onChange={e => set("largo", e.target.value)} placeholder="Largo (m)" style={{ ...prodInp, width:110 }} aria-label="Largo en metros"/>
+                <button type="button" onClick={() => { const r = numPP(f.ancho) * numPP(f.largo); if (r > 0) set("rendimiento", String(Math.round(r * 100) / 100)); }} style={btnSecPP}>= m²</button>
+              </div>
+            )}
+            {costoUso !== null && <div style={{ marginTop:10, fontSize:14, fontWeight:700, color:"#1565c0" }}>Costo por {f.unidadUso.replace(/s$/, "")}: {$n(costoUso)}</div>}
+          </>}
+        </div>
+      )}
+
+      <div><label style={prodLbl}>Proveedor habitual</label>
+        <select value={f.proveedorId} onChange={e => set("proveedorId", e.target.value)} style={{ ...prodInp, cursor:"pointer" }} aria-label="Proveedor">
+          <option value="">{!f.proveedorId && materia?.proveedor ? `${materia.proveedor} (sin vincular)` : "— Ninguno —"}</option>
+          {[...proveedores].sort((a, b) => nomProveedor(a).localeCompare(nomProveedor(b))).map(p => <option key={p.fireId} value={p.fireId}>{nomProveedor(p)}</option>)}
+        </select></div>
+
+      {provs.length > 0 && (
+        <div style={{ border:"1px solid var(--c-border)", borderRadius:10, overflow:"hidden" }}>
+          <div style={{ background:"#f8f9fa", padding:"8px 12px", fontSize:12, fontWeight:700, color:"#4a5568" }}>🛒 Último precio de cada proveedor (de Compras)</div>
+          {provs.map((p, i) => (
+            <div key={p.proveedor} style={{ display:"flex", justifyContent:"space-between", padding:"7px 12px", fontSize:13, borderTop:"1px solid var(--c-row)" }}>
+              <span>{i === 0 && provs.length > 1 ? "🏆 " : ""}{p.proveedor} <span style={{ color:"#a09080", fontSize:11 }}>{fmtFecha(p.fecha)}</span></span>
+              <b>{$ar(p.precio)}</b>
+            </div>
+          ))}
+        </div>
+      )}
+    </ProdModal>
+  );
+}
+
+// ═══ IMPRESORAS: juego de tintas + modos ═══════════════════════════════════
+function listaImpresorasV2(impresoras) {
+  return [...impresoras].sort((a, b) => (a.nombre || "").localeCompare(b.nombre || ""))
+    .concat([{ fireId: KONICA_ID, nombre:"Konica Minolta C558", marca:"Konica Minolta", modelo:"bizhub C558", virtual:true }]);
+}
+
+function ImpresorasCostosV2({ showToast }) {
+  const [impresoras, cargI] = useColeccion("impresoras");
+  const [materias] = useColeccion("materiasPrimas");
+  const [viejas] = useColeccion("costeoImpresoras");
+  const { map: formulas } = useFormulasImpresion();
+  const [abierta, setAbierta] = useState(null);
+  const [nueva, setNueva] = useState(null);
+  const lista = listaImpresorasV2(impresoras);
+
+  if (abierta) {
+    const imp = lista.find(i => i.fireId === abierta) || { fireId: abierta, nombre: formulas[abierta]?.nombre || "Impresora" };
+    return <FormulaImpresoraV2 imp={imp} formula={formulas[abierta]} vieja={viejas.find(v => v.fireId === abierta)} materias={materias}
+      onVolver={() => setAbierta(null)} showToast={showToast}/>;
+  }
+
+  const guardarNueva = async () => {
+    if (!nueva.nombre.trim()) { showToast("Poné un nombre", "error"); return; }
+    const ref = await addDoc(collection(db, "impresoras"), { nombre: nueva.nombre.trim(), marca: nueva.marca.trim(), modelo: nueva.modelo.trim(), notas:"", creadoEn: new Date().toISOString() });
+    setNueva(null); showToast("Impresora agregada ✅"); setAbierta(ref.id);
+  };
+
+  return (
+    <div>
+      {nueva && (
+        <ProdModal titulo="🖨️ Agregar impresora" onClose={() => setNueva(null)} onGuardar={guardarNueva}>
+          <div><label style={prodLbl}>Nombre *</label><input value={nueva.nombre} onChange={e => setNueva(x => ({ ...x, nombre:e.target.value }))} placeholder="Ej: Plotter Hancolor" style={prodInp} autoFocus aria-label="Nombre de la impresora"/></div>
+          <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12 }}>
+            <div><label style={prodLbl}>Marca</label><input value={nueva.marca} onChange={e => setNueva(x => ({ ...x, marca:e.target.value }))} style={prodInp} aria-label="Marca"/></div>
+            <div><label style={prodLbl}>Modelo</label><input value={nueva.modelo} onChange={e => setNueva(x => ({ ...x, modelo:e.target.value }))} style={prodInp} aria-label="Modelo"/></div>
+          </div>
+        </ProdModal>
+      )}
+      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", gap:10, flexWrap:"wrap", marginBottom:14 }}>
+        <div style={{ fontSize:13, color:"#718096", maxWidth:560 }}>Cada impresora tiene su juego de tintas y sus modos. El costo por impresión se recalcula solo cuando cambia el precio de una tinta.</div>
+        <button onClick={() => setNueva({ nombre:"", marca:"", modelo:"" })} style={btnPri("#1a2340")}>➕ Agregar impresora</button>
+      </div>
+      {cargI ? <div style={{ ...prodCard, padding:30, textAlign:"center", color:"#a09080" }}>Cargando…</div> : (
+        <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fill, minmax(280px, 1fr))", gap:14 }}>
+          {lista.map(imp => {
+            const f = formulas[imp.fireId], u = uniImp(f), vieja = viejas.find(v => v.fireId === imp.fireId);
+            const modos = (f?.modos || []).map(m => ({ m, c: calcModo(f, m, materias) }));
+            return (
+              <button key={imp.fireId} onClick={() => setAbierta(imp.fireId)} style={{ ...prodCard, padding:"16px 18px", textAlign:"left", border:"1.5px solid transparent", cursor:"pointer", fontFamily:"inherit", display:"flex", flexDirection:"column", justifyContent:"flex-start" }}>
+                <div style={{ fontWeight:800, fontSize:16, color:"#1a2340" }}>🖨️ {imp.nombre}</div>
+                <div style={{ fontSize:12, color:"#a09080", marginBottom:10 }}>{[imp.marca, imp.modelo].filter(Boolean).join(" · ") || " "}</div>
+                {modos.length ? modos.map(({ m, c }) => (
+                  <div key={m.id} style={{ display:"flex", justifyContent:"space-between", gap:8, fontSize:13, padding:"5px 0", borderTop:"1px solid var(--c-row)" }}>
+                    <span style={{ color:"#4a5568" }}>{m.nombre || "Modo"}</span>
+                    {c.problemas.length ? <span style={{ color:"#e65100", fontWeight:700, fontSize:12 }}>⚠️ incompleto</span>
+                      : <b style={{ color:"#1a2340" }}>{$n(c.costo)} <span style={{ fontWeight:400, color:"#a09080" }}>/ {u.corto}</span></b>}
+                  </div>
+                )) : (
+                  <div style={{ fontSize:13, color:"#e65100", fontWeight:600 }}>Sin fórmula todavía{vieja ? " · hay una fórmula anterior para traer" : ""}</div>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const MODOS_SUGERIDOS = [
+  { nombre:"Color estándar",     soloNegro:false },
+  { nombre:"Color alta calidad", soloNegro:false },
+  { nombre:"B/N",                soloNegro:true  },
+];
+const esNegro = (m) => /\b(negro|negra|black|bk|pk|mk|k)\b/.test(normTxt(m?.nombre));
+const formulaVacia = () => ({ unidad:"hoja", tintas:[], modos:[{ id: nuevoIdPP(), nombre:"Color estándar", rinde:"", usa:[], rindeTinta:{} }], extra:"" });
+
+function FormulaImpresoraV2({ imp, formula, vieja, materias, onVolver, showToast }) {
+  const [f, setF] = useState(() => formula ? JSON.parse(JSON.stringify({ ...formulaVacia(), ...formula })) : formulaVacia());
+  const [dirty, setDirty] = useState(false);
+  const [guardando, setGuardando] = useState(false);
+  const [crearTinta, setCrearTinta] = useState(null);   // { filaId } → crea una materia prima y la pone en esa fila
+  const [traer, setTraer] = useState(false);
+  const u = uniImp(f);
+  const cambiar = (fn) => { setF(x => fn(JSON.parse(JSON.stringify(x)))); setDirty(true); };
+
+  const tintasMP = materias.filter(m => tipoMP(m) === "tinta").sort((a, b) => (a.nombre || "").localeCompare(b.nombre || ""));
+  const otrasMP = materias.filter(m => tipoMP(m) !== "tinta").sort((a, b) => (a.nombre || "").localeCompare(b.nombre || ""));
+  const matDe = (t) => materias.find(m => m.fireId === t.materiaId);
+
+  const agregarTinta = () => cambiar(x => { const id = nuevoIdPP(); x.tintas.push({ id, materiaId:"", cant:1 });
+    x.modos.forEach(m => { if (!/b\s*\/?\s*n|negro|mono/i.test(m.nombre || "")) m.usa = [...(m.usa || []), id]; }); return x; });
+  const quitarTinta = (id) => cambiar(x => { x.tintas = x.tintas.filter(t => t.id !== id);
+    x.modos.forEach(m => { m.usa = (m.usa || []).filter(k => k !== id); if (m.rindeTinta) delete m.rindeTinta[id]; }); return x; });
+  const setTinta = (id, k, v) => cambiar(x => { const t = x.tintas.find(t => t.id === id); t[k] = v;
+    if (k === "materiaId") x.modos.forEach(m => { if (/b\s*\/?\s*n|negro|mono/i.test(m.nombre || "") && esNegro(materias.find(z => z.fireId === v)) && !(m.usa || []).includes(id)) m.usa = [...(m.usa || []), id]; });
+    return x; });
+  const agregarModo = (sug) => cambiar(x => {
+    const usa = x.tintas.filter(t => !sug?.soloNegro || esNegro(materias.find(m => m.fireId === t.materiaId))).map(t => t.id);
+    x.modos.push({ id: nuevoIdPP(), nombre: sug?.nombre || "", rinde:"", usa, rindeTinta:{} }); return x; });
+  const setModo = (id, k, v) => cambiar(x => { x.modos.find(m => m.id === id)[k] = v; return x; });
+  const toggleUsa = (mid, tid) => cambiar(x => { const m = x.modos.find(m => m.id === mid); const s = new Set(m.usa || []); s.has(tid) ? s.delete(tid) : s.add(tid); m.usa = [...s]; return x; });
+  const setRindeTinta = (mid, tid, v) => cambiar(x => { const m = x.modos.find(m => m.id === mid); m.rindeTinta = { ...(m.rindeTinta || {}), [tid]: v }; if (v === "") delete m.rindeTinta[tid]; return x; });
+  const quitarModo = (id) => cambiar(x => { x.modos = x.modos.filter(m => m.id !== id); return x; });
+
+  const guardar = async () => {
+    const sinNombre = f.modos.find(m => !(m.nombre || "").trim());
+    if (sinNombre) { showToast("Cada modo necesita un nombre", "error"); return; }
+    setGuardando(true);
+    try {
+      const limpia = {
+        nombre: imp.nombre || "", unidad: f.unidad,
+        tintas: f.tintas.filter(t => t.materiaId).map(t => ({ id:t.id, materiaId:t.materiaId, cant: numPP(t.cant) || 1 })),
+        modos: f.modos.map(m => ({ id:m.id, nombre:(m.nombre || "").trim(), rinde: numPP(m.rinde),
+          usa: (m.usa || []).filter(k => f.tintas.some(t => t.id === k && t.materiaId)),
+          rindeTinta: Object.fromEntries(Object.entries(m.rindeTinta || {}).filter(([k, v]) => numPP(v) > 0).map(([k, v]) => [k, numPP(v)])) })),
+        extra: numPP(f.extra), actualizado: new Date().toISOString(),
+      };
+      await setDoc(doc(db, "formulasImpresion", imp.fireId), limpia);
+      setDirty(false); showToast("Fórmula guardada ✅");
+    } catch (e) { console.error(e); showToast("Error al guardar", "error"); }
+    setGuardando(false);
+  };
+  const volver = () => { if (dirty && !window.confirm("Hay cambios sin guardar. ¿Salir igual?")) return; onVolver(); };
+
+  const inpS = { ...prodInp, padding:"8px 10px", fontSize:13 };
+  const hayVieja = vieja && (vieja.insumos || []).some(x => (x.detalle || "").trim() || parseFloat(x.costo) > 0);
+
+  return (
+    <div>
+      {crearTinta && <ModalMateriaV2 inicial={{ tipoMP:"tinta" }} onClose={() => setCrearTinta(null)} showToast={showToast}
+        onCreada={(id) => setTinta(crearTinta.filaId, "materiaId", id)}/>}
+      {traer && <TraerFormulaViejaV2 vieja={vieja} materias={materias} onClose={() => setTraer(false)} showToast={showToast}
+        onAplicar={(nf) => { setF(nf); setDirty(true); setTraer(false); }}/>}
+
+      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", gap:10, flexWrap:"wrap", marginBottom:14 }}>
+        <button onClick={volver} style={btnSecPP}>← Impresoras</button>
+        <div style={{ fontWeight:800, fontSize:18, color:"#1a2340", flex:1, minWidth:180 }}>🖨️ {imp.nombre}</div>
+        <button onClick={guardar} disabled={guardando || !dirty} style={{ ...btnPri(), opacity: (guardando || !dirty) ? .5 : 1 }}>{guardando ? "Guardando…" : dirty ? "💾 Guardar fórmula" : "✓ Guardada"}</button>
+      </div>
+
+      {hayVieja && !formula && !f.tintas.length && (
+        <div style={{ background:"#fff8e1", border:"1.5px solid #ffcc80", borderRadius:12, padding:"12px 14px", marginBottom:14, display:"flex", gap:12, alignItems:"center", flexWrap:"wrap" }}>
+          <div style={{ flex:1, minWidth:220, fontSize:13, color:"#7a4f01" }}>Esta impresora tiene una <b>fórmula anterior</b> con {(vieja.insumos || []).length} insumo{(vieja.insumos || []).length !== 1 ? "s" : ""} ({$n(costoPorImpresion(vieja))} por {uniImp(vieja).corto}). Podés traerla y vincular cada tinta con tus materias primas.</div>
+          <button onClick={() => setTraer(true)} style={btnPri("#e65100")}>📥 Traer fórmula anterior</button>
+        </div>
+      )}
+
+      {/* Unidad */}
+      <div style={{ ...prodCard, padding:"14px 16px", marginBottom:14 }}>
+        <label style={prodLbl}>¿Cómo se mide lo que imprime?</label>
+        <div style={{ display:"flex", gap:8, flexWrap:"wrap" }}>
+          {UNIDADES_IMP_V2.map(x => { const act = f.unidad === x.id;
+            return <button key={x.id} onClick={() => cambiar(z => { z.unidad = x.id; return z; })} style={{ padding:"8px 14px", borderRadius:8, fontSize:13, fontWeight:700, cursor:"pointer",
+              border:`2px solid ${act ? "var(--c-pri)" : "var(--c-border)"}`, background: act ? "var(--c-soft)" : "#fff", color: act ? "var(--c-pri)" : "#4a5568" }}>Por {x.label.toLowerCase()}</button>; })}
+        </div>
+      </div>
+
+      {/* Juego de tintas */}
+      <div style={{ ...prodCard, padding:"14px 16px", marginBottom:14 }}>
+        <div style={{ fontWeight:800, fontSize:15, color:"#1a2340" }}>💧 Juego de tintas</div>
+        <div style={{ fontSize:12, color:"#718096", marginBottom:10 }}>Las tintas o toners que usa. El precio sale de Materias primas y se actualiza solo con cada compra.</div>
+        {f.tintas.map(t => { const m = matDe(t);
+          return (
+            <div key={t.id} style={{ display:"flex", gap:8, alignItems:"center", marginBottom:8, flexWrap:"wrap" }}>
+              <select value={t.materiaId} onChange={e => e.target.value === "__nueva" ? setCrearTinta({ filaId:t.id }) : setTinta(t.id, "materiaId", e.target.value)} style={{ ...inpS, flex:"1 1 220px", width:"auto", cursor:"pointer" }} aria-label="Tinta">
+                <option value="">— Elegí la tinta —</option>
+                {tintasMP.length > 0 && <optgroup label="Tintas y toners">{tintasMP.map(m => <option key={m.fireId} value={m.fireId}>{m.nombre}</option>)}</optgroup>}
+                {otrasMP.length > 0 && <optgroup label="Otras materias primas">{otrasMP.map(m => <option key={m.fireId} value={m.fireId}>{m.nombre}</option>)}</optgroup>}
+                <option value="__nueva">➕ Crear tinta nueva…</option>
+              </select>
+              <input type="number" inputMode="decimal" value={t.cant} onChange={e => setTinta(t.id, "cant", e.target.value)} style={{ ...inpS, width:64 }} aria-label="Cantidad en el juego" title="Cuántas trae el juego"/>
+              <span style={{ fontSize:12, color:"#718096", minWidth:60 }}>{m?.unidad || "unid."}</span>
+              <span style={{ fontSize:13, fontWeight:700, color: m && parseFloat(m.precioCosto) > 0 ? "#1a2340" : "#c62828", minWidth:80, textAlign:"right" }}>{m ? $ar((parseFloat(m.precioCosto) || 0) * (numPP(t.cant) || 1)) : "—"}</span>
+              <button onClick={() => quitarTinta(t.id)} style={{ ...btnDel, padding:"5px 8px" }} aria-label="Quitar tinta">✕</button>
+            </div>
+          ); })}
+        <button onClick={agregarTinta} style={{ ...btnSecPP, marginTop:4 }}>➕ Agregar tinta</button>
+        {f.tintas.length > 0 && <div style={{ marginTop:10, fontSize:13, color:"#4a5568" }}>Juego completo: <b>{$ar(f.tintas.reduce((s, t) => s + (parseFloat(matDe(t)?.precioCosto) || 0) * (numPP(t.cant) || 1), 0))}</b></div>}
+      </div>
+
+      {/* Modos */}
+      <div style={{ fontWeight:800, fontSize:15, color:"#1a2340", margin:"4px 2px 2px" }}>⚙️ Modos de impresión</div>
+      <div style={{ fontSize:12, color:"#718096", margin:"0 2px 10px" }}>Cada modo dice qué tintas gasta y cuántas {u.pl} rinde el juego. Ej: Color estándar 6.000 · Alta calidad 2.000 · B/N solo la negra.</div>
+      {f.modos.map(mo => {
+        const c = calcModo({ ...f, tintas: f.tintas.filter(t => t.materiaId) }, mo, materias);
+        const porTinta = Object.keys(mo.rindeTinta || {}).length > 0 || mo._porTinta;
+        return (
+          <div key={mo.id} style={{ ...prodCard, padding:"14px 16px", marginBottom:12, borderLeft:"4px solid var(--c-pri)" }}>
+            <div style={{ display:"flex", gap:10, alignItems:"flex-end", flexWrap:"wrap" }}>
+              <div style={{ flex:"1 1 180px" }}><label style={prodLbl}>Nombre del modo</label>
+                <input value={mo.nombre} onChange={e => setModo(mo.id, "nombre", e.target.value)} placeholder="Ej: Color estándar" style={inpS} aria-label="Nombre del modo"/></div>
+              <div style={{ flex:"0 1 170px" }}><label style={prodLbl}>El juego rinde ({u.pl})</label>
+                <input type="number" inputMode="decimal" value={mo.rinde} onChange={e => setModo(mo.id, "rinde", e.target.value)} placeholder="Ej: 6000" style={inpS} aria-label="Rendimiento del modo"/></div>
+              <div style={{ textAlign:"right", minWidth:130 }}>
+                <div style={{ fontSize:11, color:"#a09080", fontWeight:700, textTransform:"uppercase" }}>Costo por {u.corto}</div>
+                {c.problemas.length ? <div style={{ fontSize:12, color:"#e65100", fontWeight:700 }}>⚠️ {c.problemas[0]}</div>
+                  : <div style={{ fontSize:22, fontWeight:800, color:"#1a2340" }}>{$n(c.costo)}</div>}
+              </div>
+              {f.modos.length > 1 && <button onClick={() => quitarModo(mo.id)} style={{ ...btnDel, padding:"6px 9px" }} aria-label="Quitar modo">🗑</button>}
+            </div>
+            {f.tintas.length > 0 && <>
+              <div style={{ fontSize:12, fontWeight:600, color:"#4a5568", margin:"12px 0 6px" }}>Tintas que usa este modo:</div>
+              <div style={{ display:"flex", gap:6, flexWrap:"wrap" }}>
+                {f.tintas.map(t => { const m = matDe(t), on = (mo.usa || []).includes(t.id);
+                  return <button key={t.id} onClick={() => toggleUsa(mo.id, t.id)} style={{ padding:"5px 11px", borderRadius:20, fontSize:12, fontWeight:700, cursor:"pointer",
+                    border:`1.5px solid ${on ? "#6a1b9a" : "var(--c-border)"}`, background: on ? "#f3e5f5" : "#fff", color: on ? "#6a1b9a" : "#a0aec0" }}>{on ? "✓ " : ""}{m?.nombre || "(sin elegir)"}</button>; })}
+              </div>
+              <label style={{ display:"flex", gap:6, alignItems:"center", fontSize:12, color:"#718096", marginTop:10, cursor:"pointer" }}>
+                <input type="checkbox" checked={!!porTinta} onChange={e => cambiar(x => { const m = x.modos.find(z => z.id === mo.id); if (e.target.checked) m._porTinta = true; else { delete m._porTinta; m.rindeTinta = {}; } return x; })}/>
+                Algunas tintas rinden distinto (ej: el toner negro dura más)
+              </label>
+              {porTinta && (
+                <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fill, minmax(200px, 1fr))", gap:8, marginTop:8 }}>
+                  {f.tintas.filter(t => (mo.usa || []).includes(t.id)).map(t => (
+                    <div key={t.id} style={{ display:"flex", gap:6, alignItems:"center" }}>
+                      <span style={{ fontSize:12, flex:1, color:"#4a5568" }}>{matDe(t)?.nombre || "(sin elegir)"}</span>
+                      <input type="number" inputMode="decimal" value={mo.rindeTinta?.[t.id] ?? ""} onChange={e => setRindeTinta(mo.id, t.id, e.target.value)} placeholder={String(mo.rinde || "rinde")} style={{ ...inpS, width:90 }} aria-label={`Rinde ${matDe(t)?.nombre || ""}`}/>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {c.filas.length > 0 && !c.problemas.length && (
+                <div style={{ fontSize:11, color:"#a09080", marginTop:10 }}>
+                  {c.filas.map(r => `${r.m.nombre}: ${$ar(r.precio)} ÷ ${fmtN(r.rinde)} = ${$n(r.porImp)}`).join(" · ")}{c.extra > 0 ? ` · otros ${$n(c.extra)}` : ""}
+                </div>
+              )}
+            </>}
+          </div>
+        );
+      })}
+      <div style={{ display:"flex", gap:8, flexWrap:"wrap", marginBottom:14 }}>
+        {MODOS_SUGERIDOS.filter(s => !f.modos.some(m => normTxt(m.nombre) === normTxt(s.nombre))).map(s =>
+          <button key={s.nombre} onClick={() => agregarModo(s)} style={btnSecPP}>➕ {s.nombre}</button>)}
+        <button onClick={() => agregarModo(null)} style={btnSecPP}>➕ Otro modo</button>
+      </div>
+
+      {/* Otros costos */}
+      <div style={{ ...prodCard, padding:"14px 16px", marginBottom:14 }}>
+        <label style={prodLbl}>Otros costos por {u.corto} (opcional): desgaste de cabezal, service, papel de limpieza…</label>
+        <div style={{ display:"flex", gap:8, alignItems:"center" }}>
+          <span style={{ fontWeight:700 }}>$</span>
+          <input type="number" inputMode="decimal" value={f.extra} onChange={e => cambiar(x => { x.extra = e.target.value; return x; })} placeholder="0" style={{ ...inpS, width:120 }} aria-label="Otros costos por impresión"/>
+          <span style={{ fontSize:12, color:"#a09080" }}>se suma a todos los modos</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Traer la fórmula anterior (costeoImpresoras) vinculando cada insumo con una materia prima ──
+// No borra la fórmula vieja. Las tintas que no existan se crean como materia prima (tipo tinta) al aplicar.
+function TraerFormulaViejaV2({ vieja, materias, onClose, onAplicar, showToast }) {
+  const insumos = (vieja?.insumos || []).filter(x => (x.detalle || "").trim() || parseFloat(x.costo) > 0);
+  const buscar = (det) => { const n = normTxt(det); if (!n) return "";
+    const exacta = materias.find(m => normTxt(m.nombre) === n); if (exacta) return exacta.fireId;
+    const parecida = materias.find(m => tipoMP(m) === "tinta" && (normTxt(m.nombre).includes(n) || n.includes(normTxt(m.nombre))));
+    return parecida ? parecida.fireId : "__crear"; };
+  const [filas, setFilas] = useState(() => insumos.map(x => ({ ...x, destino: buscar(x.detalle) })));
+  const [aplicando, setAplicando] = useState(false);
+  const setDestino = (i, v) => setFilas(fs => fs.map((f, j) => j === i ? { ...f, destino:v } : f));
+
+  const aplicar = async () => {
+    setAplicando(true);
+    try {
+      const tintas = [], rinde = {};
+      for (const fi of filas) {
+        if (fi.destino === "__no") continue;
+        let materiaId = fi.destino;
+        if (materiaId === "__crear") {
+          const ref = await addDoc(collection(db, "materiasPrimas"), { nombre: (fi.detalle || "Tinta").trim(), descripcion:"", tipoMP:"tinta", unidad:"botella",
+            precioCosto: parseFloat(fi.costo) || 0, rendimiento:0, unidadUso:"", proveedorId:"", proveedor:"", categoria:"", categoriaKey:"",
+            costoFecha: hoyISO(), origenCosto:"manual", origen:"formulaImpresora", creadoEn: new Date().toISOString() });
+          materiaId = ref.id;
+        } else if (!materias.find(m => m.fireId === materiaId)?.tipoMP) {
+          await updateDoc(doc(db, "materiasPrimas", materiaId), { tipoMP:"tinta" });
+        }
+        const id = nuevoIdPP(); tintas.push({ id, materiaId, cant:1 }); rinde[id] = parseFloat(fi.rendimiento) || 0;
+      }
+      // El rendimiento que más se repite queda como el del modo; los distintos, como rendimiento propio de esa tinta
+      const cuenta = {}; Object.values(rinde).filter(r => r > 0).forEach(r => { cuenta[r] = (cuenta[r] || 0) + 1; });
+      const comun = parseFloat(Object.entries(cuenta).sort((a, b) => b[1] - a[1])[0]?.[0]) || 0;
+      const rindeTinta = Object.fromEntries(Object.entries(rinde).filter(([, r]) => r > 0 && r !== comun));
+      onAplicar({ unidad: vieja.unidad || "hoja", tintas, extra:"",
+        modos: [{ id: nuevoIdPP(), nombre:"Color estándar", rinde: comun || "", usa: tintas.map(t => t.id), rindeTinta }] });
+      showToast("Fórmula traída. Revisala y tocá Guardar ✅");
+    } catch (e) { console.error(e); showToast("Error al traer la fórmula", "error"); setAplicando(false); }
+  };
+
+  const nCrear = filas.filter(f => f.destino === "__crear").length;
+  return (
+    <ProdModal titulo="📥 Traer fórmula anterior" onClose={onClose} onGuardar={aplicar} guardando={aplicando} textoGuardar="Traer a la fórmula" ancho={640}>
+      <div style={{ fontSize:13, color:"#4a5568" }}>Elegí con qué materia prima va cada insumo. El precio pasa a salir de Materias primas (se actualiza con las compras). La fórmula vieja no se borra.</div>
+      <div style={{ overflowX:"auto" }}>
+        <table style={{ width:"100%", borderCollapse:"collapse", minWidth:520 }}>
+          <thead><tr>{["Insumo anterior","Costo","Rinde","Va con…"].map(h => <th key={h} style={prodTh}>{h}</th>)}</tr></thead>
+          <tbody>{filas.map((fi, i) => { const m = materias.find(x => x.fireId === fi.destino);
+            const difiere = m && Math.abs((parseFloat(m.precioCosto) || 0) - (parseFloat(fi.costo) || 0)) > 0.5;
+            return (
+              <tr key={i}>
+                <td style={{ ...prodTd, fontWeight:700 }}>{fi.detalle || "(sin nombre)"}</td>
+                <td style={prodTd}>{$ar(fi.costo)}</td>
+                <td style={prodTd}>{fmtN(fi.rendimiento)}</td>
+                <td style={prodTd}>
+                  <select value={fi.destino} onChange={e => setDestino(i, e.target.value)} style={{ ...prodInp, padding:"7px 9px", fontSize:13, cursor:"pointer" }} aria-label={`Materia prima para ${fi.detalle}`}>
+                    <option value="__crear">➕ Crear materia prima nueva ({$ar(fi.costo)})</option>
+                    <option value="__no">✕ No traer</option>
+                    {[...materias].sort((a, b) => (tipoMP(a) === "tinta" ? 0 : 1) - (tipoMP(b) === "tinta" ? 0 : 1) || (a.nombre || "").localeCompare(b.nombre || ""))
+                      .map(mm => <option key={mm.fireId} value={mm.fireId}>{tipoMP(mm) === "tinta" ? "💧 " : ""}{mm.nombre} ({$ar(mm.precioCosto)})</option>)}
+                  </select>
+                  {difiere && <div style={{ fontSize:11, color:"#e65100", marginTop:3 }}>Se va a usar el precio de materias primas: {$ar(m.precioCosto)}</div>}
+                </td>
+              </tr>
+            ); })}</tbody>
+        </table>
+      </div>
+      {nCrear > 0 && <div style={{ fontSize:12, color:"#6a1b9a", background:"#f3e5f5", borderRadius:8, padding:"8px 10px" }}>Se van a crear {nCrear} materia{nCrear !== 1 ? "s" : ""} prima{nCrear !== 1 ? "s" : ""} nueva{nCrear !== 1 ? "s" : ""} de tipo tinta.</div>}
+    </ProdModal>
+  );
+}
+
+// ═══ Pantalla completa de la etapa 1 (para probar como pestaña nueva, sin sacar nada de lo viejo) ═══
+function PreciosV2({ showToast, onCambioCosto }) {
+  const [tab, setTab] = useState("materias");
+  return (
+    <div style={{ fontFamily:"'DM Sans',sans-serif" }}>
+      <div style={{ display:"flex", gap:6, marginBottom:16, flexWrap:"wrap" }}>
+        {[["materias","🧪 Materias primas"],["impresoras","🖨️ Impresoras"],["ajustes","⚙️ Ajustes"]].map(([id, l]) => {
+          const act = tab === id;
+          return <button key={id} onClick={() => setTab(id)} style={{ padding:"9px 16px", borderRadius:10, fontSize:14, fontWeight:700, cursor:"pointer", border:"none",
+            background: act ? "var(--c-pri)" : "#fff", color: act ? "#fff" : "#4a5568", boxShadow: act ? "none" : "0 1px 4px rgba(0,0,0,.08)" }}>{l}</button>;
+        })}
+      </div>
+      {tab === "materias" && <MateriasPrimasV2 showToast={showToast} onCambioCosto={onCambioCosto}/>}
+      {tab === "impresoras" && <ImpresorasCostosV2 showToast={showToast}/>}
+      {tab === "ajustes" && <AjustesPreciosV2 showToast={showToast}/>}
+    </div>
+  );
+}
+
+
 function MateriasPrimasView({ showToast }) {
   const [materias, setMaterias]         = useState([]);
   const [proveedores, setProveedores]   = useState([]);
