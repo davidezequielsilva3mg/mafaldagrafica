@@ -4966,13 +4966,9 @@ function ComprasView({ showToast }) {
 // No cuenta las impresiones canceladas ni las que dieron error.
 // Equipos que tienen su propia pestaña de producción. Los registros viejos de "produccion" sin campo equipo son de la i3200.
 const EQUIPOS_PLOTTER = {
-  i3200: { id:"i3200", nombre:"Hancolor i3200",   adivinar:/i?3200/i },
-  dtfuv: { id:"dtfuv", nombre:"Hancolor DTF UV",  adivinar:/uv/i },
+  i3200: { id:"i3200", nombre:"Hancolor i3200",   },
+  dtfuv: { id:"dtfuv", nombre:"Hancolor DTF UV",  anchoMaterial:0.30 },   // material de 30 cm → metros lineales = m² ÷ 0,30
 };
-
-// El RIPLOG puede traer trabajos de varias impresoras. Busca en cada trabajo el campo que dice en qué equipo salió.
-const RIPLOG_ETIQ_EQUIPO = /impresora|dispositivo|printer|device|equipo|modelo|m[áa]quina|salida a|cola/i;
-const RIPLOG_ETIQ_NO = /fecha|hora|copias|dimensi|tama|resoluci|archivo|trabajo|estado|tiempo|usuario/i;
 
 function leerRiplog(texto) {
   const limpiar = (s) => (s||"").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
@@ -4980,19 +4976,8 @@ function leerRiplog(texto) {
     const m = bloque.match(new RegExp(etiqueta + "[:\\s]*</TH>\\s*<TD[^>]*>([\\s\\S]*?)</TD>", "i"));
     return m ? limpiar(m[1]) : "";
   };
-  const equipoDe = (bloque) => {
-    const re = /<TH[^>]*>([\s\S]*?)<\/TH>\s*<TD[^>]*>([\s\S]*?)<\/TD>/gi;
-    let m;
-    while ((m = re.exec(bloque))) {
-      const et = limpiar(m[1]);
-      if (RIPLOG_ETIQ_EQUIPO.test(et) && !RIPLOG_ETIQ_NO.test(et)) { const v = limpiar(m[2]); if (v) return v; }
-    }
-    return "";
-  };
-  const nuevo = () => ({ meses:{}, impresiones:0, desde:null, hasta:null });
-  const todo = nuevo();
-  const porEquipo = {};
-
+  const meses = {};
+  let impresiones = 0, desde = null, hasta = null;
   const bloques = texto.split(/<TABLE class="tab1"/i);
   for (const b of bloques) {
     if (!/Iniciar impresi/i.test(b)) continue;
@@ -5007,59 +4992,20 @@ function leerRiplog(texto) {
     if (!fm) continue;
     const fecha = `${fm[3]}-${fm[2].padStart(2,"0")}-${fm[1].padStart(2,"0")}`;
     const clave = fecha.slice(0,7);
+    const r = meses[clave] || (meses[clave] = { sqft:0, trabajos:0, cancelados:0, errores:0, sqftNoImpreso:0 });
+    impresiones++;
+    if (!desde || fecha < desde) desde = fecha;
+    if (!hasta || fecha > hasta) hasta = fecha;
     const cancelado = /Impresi[óo]n cancelada/i.test(b);
     const error = /<TH[^>]*>[^<]*Error/i.test(b) || !campo(b, "Fecha y hora de finalizaci[óo]n de la salida");
-    const eq = equipoDe(b);
-    const destinos = [todo];
-    if (eq) destinos.push(porEquipo[eq] || (porEquipo[eq] = nuevo()));
-    for (const g of destinos) {
-      const r = g.meses[clave] || (g.meses[clave] = { sqft:0, trabajos:0, cancelados:0, errores:0, sqftNoImpreso:0 });
-      g.impresiones++;
-      if (!g.desde || fecha < g.desde) g.desde = fecha;
-      if (!g.hasta || fecha > g.hasta) g.hasta = fecha;
-      if (cancelado) { r.cancelados++; r.sqftNoImpreso += sqft; continue; }
-      if (error) { r.errores++; r.sqftNoImpreso += sqft; continue; }
-      r.trabajos++; r.sqft += sqft;
-    }
+    if (cancelado) { r.cancelados++; r.sqftNoImpreso += sqft; continue; }
+    if (error) { r.errores++; r.sqftNoImpreso += sqft; continue; }
+    r.trabajos++; r.sqft += sqft;
   }
-  return { ...todo, porEquipo };
+  return { meses, impresiones, desde, hasta };
 }
 
-function ModalRiplog({ datos: datosArchivo, registros, equipo, onClose, showToast }) {
-  const hoyMes = new Date().toLocaleDateString("sv-SE").slice(0,7);
-  // Equipos que aparecen en el archivo, con sus m² totales
-  const equiposArchivo = Object.entries(datosArchivo.porEquipo || {})
-    .map(([nombre, g]) => ({ nombre, impresiones: g.impresiones, sqft: Object.values(g.meses).reduce((s, x) => s + x.sqft, 0) }))
-    .sort((a, b) => b.sqft - a.sqft);
-  const separa = equiposArchivo.length > 0;
-  const [eqSel, setEqSel] = useState(separa ? (equiposArchivo.find(e => equipo.adivinar.test(e.nombre))?.nombre || "") : "__todo");
-  const [eqMemo, setEqMemo] = useState(null);       // lo que quedó guardado la última vez para este equipo
-  useEffect(() => {
-    if (!separa) return;
-    getDoc(doc(db, "config", "riplogEquipos")).then(d => {
-      const guardado = d.exists() ? d.data()[equipo.id] : null;
-      if (guardado && datosArchivo.porEquipo[guardado]) { setEqMemo(guardado); setEqSel(guardado); }
-    }).catch(() => {});
-  }, []);
-  const datos = eqSel === "__todo" ? datosArchivo : (datosArchivo.porEquipo[eqSel] || { meses:{}, impresiones:0, desde:null, hasta:null });
-  return <ModalRiplogMeses key={eqSel} datos={datos} registros={registros} equipo={equipo} onClose={onClose} showToast={showToast}
-    selector={separa && (
-      <div style={{ background:"var(--c-softer)", border:"1px solid var(--c-border)", borderRadius:10, padding:"10px 14px", marginBottom:14 }}>
-        <div style={{ fontSize:13, fontWeight:700, color:"#1a2340", marginBottom:6 }}>El archivo trae {equiposArchivo.length} equipo{equiposArchivo.length > 1 ? "s" : ""}. ¿Cuál es la {equipo.nombre}?</div>
-        <select value={eqSel} onChange={e => setEqSel(e.target.value)}
-          style={{ width:"100%", padding:"9px 12px", borderRadius:8, border:"1.5px solid var(--c-pri)", fontSize:14, fontFamily:"'DM Sans',sans-serif", outline:"none", background:"#fff" }}>
-          {!eqSel && <option value="">— Elegí el equipo —</option>}
-          {equiposArchivo.map(e => <option key={e.nombre} value={e.nombre}>{e.nombre} · {e.impresiones.toLocaleString("es-AR")} impresiones · {Math.round(e.sqft * SQ_FT_TO_M2).toLocaleString("es-AR")} m²</option>)}
-          <option value="__todo">Todo el archivo, sin separar por equipo</option>
-        </select>
-        {eqMemo && eqMemo === eqSel && <div style={{ fontSize:11, color:"#a09080", marginTop:5 }}>Es el que elegiste la última vez para este equipo.</div>}
-      </div>
-    )}
-    alGuardar={separa && eqSel && eqSel !== "__todo" ? () => setDoc(doc(db, "config", "riplogEquipos"), { [equipo.id]: eqSel }, { merge:true }) : null}
-    aviso={!separa ? `No encontré en el archivo en qué equipo salió cada trabajo, así que se toma todo el archivo como ${equipo.nombre}.` : eqSel === "__todo" ? "Ojo: así se suman los trabajos de todos los equipos." : null}/>;
-}
-
-function ModalRiplogMeses({ datos, registros, equipo, onClose, showToast, selector, alGuardar, aviso }) {
+function ModalRiplog({ datos, registros, equipo, onClose, showToast }) {
   const hoyMes = new Date().toLocaleDateString("sv-SE").slice(0,7);
   const filas = Object.entries(datos.meses).sort((a,b) => b[0].localeCompare(a[0])).map(([ym, d]) => {
     const [y, m] = ym.split("-").map(Number);
@@ -5082,7 +5028,6 @@ function ModalRiplogMeses({ datos, registros, equipo, onClose, showToast, select
         if (f.existe) await updateDoc(doc(db, "produccion", f.existe.fireId), datosMes);
         else await addDoc(collection(db, "produccion"), { mes: f.m - 1, anio: f.y, equipo: equipo.id, ...datosMes, cargadoEn: new Date().toISOString() });
       }
-      if (alGuardar) await alGuardar();
       showToast(`${elegidos.length} mes${elegidos.length > 1 ? "es" : ""} cargado${elegidos.length > 1 ? "s" : ""} desde el RIPLOG ✅`);
       onClose();
     } catch(e) { console.error(e); showToast("Error al guardar","error"); }
@@ -5095,10 +5040,8 @@ function ModalRiplogMeses({ datos, registros, equipo, onClose, showToast, select
     <div className="modal-ov" onClick={saving ? undefined : onClose}>
       <div onClick={e => e.stopPropagation()} style={{ background:"#fff", borderRadius:16, padding:"24px 26px", width:"min(760px, 96vw)", maxHeight:"92vh", overflowY:"auto", boxShadow:"0 24px 80px rgba(0,0,0,.25)" }}>
         <div style={{ fontSize:20, fontWeight:800, color:"#1a2340", marginBottom:4 }}>📥 Producción según el RIPLOG · {equipo.nombre}</div>
-        {selector}
-        {aviso && <div style={{ fontSize:12, color:"#f57f17", fontWeight:600, marginBottom:10 }}>⚠️ {aviso}</div>}
         <div style={{ fontSize:13, color:"#a09080", marginBottom:14 }}>
-          {datos.impresiones ? <>{datos.impresiones.toLocaleString("es-AR")} impresiones del {fmtFecha(datos.desde)} al {fmtFecha(datos.hasta)}.</> : "Elegí el equipo para ver sus meses."} Se suma ancho × alto × copias de cada trabajo; no se cuentan los cancelados ni los que dieron error.
+          {datos.impresiones.toLocaleString("es-AR")} impresiones del {fmtFecha(datos.desde)} al {fmtFecha(datos.hasta)}. Se suma ancho × alto × copias de cada trabajo; no se cuentan los cancelados ni los que dieron error.
           Marcá los meses que querés guardar: los que no tenías cargados ya vienen marcados.
         </div>
         <div style={{ overflowX:"auto", border:"1px solid var(--c-border)", borderRadius:10 }}>
@@ -5115,7 +5058,7 @@ function ModalRiplogMeses({ datos, registros, equipo, onClose, showToast, select
                   <tr key={f.ym} style={{ background: sel[f.ym] ? "var(--c-softer)" : "#fff" }}>
                     <td style={td}><input type="checkbox" checked={!!sel[f.ym]} onChange={e => setSel(s => ({ ...s, [f.ym]: e.target.checked }))} style={{ width:16, height:16, accentColor:"var(--c-pri)" }}/></td>
                     <td style={{ ...td, fontWeight:700, color:"#1a2340" }}>{MESES_ES[f.m-1]} {f.y}{f.enCurso && <span style={{ marginLeft:6, fontSize:10, color:"#f57f17", fontWeight:700 }}>EN CURSO</span>}{f.parcial && <span title="El archivo empieza a mitad de este mes" style={{ marginLeft:6, fontSize:10, color:"#f57f17", fontWeight:700 }}>PARCIAL (desde el {f.parcial})</span>}</td>
-                    <td style={td}><b>{fmt(f.d.sqft)} sq ft</b><div style={{ fontSize:11, color:"#a09080" }}>{fmt(f.d.sqft * SQ_FT_TO_M2)} m²</div></td>
+                    <td style={td}><b>{fmt(f.d.sqft)} sq ft</b><div style={{ fontSize:11, color:"#a09080" }}>{fmt(f.d.sqft * SQ_FT_TO_M2)} m²{equipo.anchoMaterial ? ` · ${fmt(f.d.sqft * SQ_FT_TO_M2 / equipo.anchoMaterial)} m lineales` : ""}</div></td>
                     <td style={td}>{f.d.trabajos}{(f.d.cancelados + f.d.errores) > 0 && <div style={{ fontSize:11, color:"#a09080" }}>+{f.d.cancelados + f.d.errores} cancel./error</div>}</td>
                     <td style={{ ...td, color: f.existe ? "#4a5568" : "#c0b0a0" }}>{f.existe ? `${fmt(f.existe.sqft)} sq ft` : "— sin cargar"}{f.existe?.nota && <div style={{ fontSize:11, color:"#a09080" }}>{f.existe.nota}</div>}</td>
                     <td style={{ ...td, fontWeight:700, color: dif === null ? "#c0b0a0" : Math.abs(pct) < 1 ? "#2e7d32" : Math.abs(pct) < 5 ? "#f57f17" : "#c62828" }}>
@@ -5211,6 +5154,10 @@ function PlotterView({ showToast, equipo = EQUIPOS_PLOTTER.i3200 }) {
   const acumulado = registros.map(r=>{ acum+=r.m2; return {...r, acum}; });
 
   const fmt = n => n>=1000 ? `${(n/1000).toFixed(1)}k` : Math.round(n).toString();
+  // Equipos con un solo ancho de material: también se muestran los metros lineales
+  const ancho = equipo.anchoMaterial || 0;
+  const ml = (m2) => ancho ? m2 / ancho : 0;
+  const fmtML = (m2) => `${ml(m2).toLocaleString("es-AR",{maximumFractionDigits:1})} m lineales`;
 
   return (
     <div>
@@ -5228,7 +5175,7 @@ function PlotterView({ showToast, equipo = EQUIPOS_PLOTTER.i3200 }) {
         </div>
         <div style={{ display:"flex", gap:8, flexWrap:"wrap" }}>
           <label style={{ background:"#fff", color:"var(--c-pri)", border:"1.5px solid var(--c-pri)", padding:"9px 18px", borderRadius:8, fontSize:14, fontWeight:700, cursor: leyendo ? "wait" : "pointer" }}
-            title={`Subí el archivo RIPLOG.HTML y la app calcula los sq ft de cada mes de la ${equipo.nombre}`}>
+            title={`Subí el RIPLOG.HTML de la ${equipo.nombre} y la app calcula los sq ft de cada mes`}>
             {leyendo ? "⏳ Leyendo…" : "📥 Cargar RIPLOG"}
             <input type="file" accept=".html,.htm" style={{ display:"none" }} disabled={leyendo}
               onChange={e => { cargarRiplog(e.target.files[0]); e.target.value = ""; }}/>
@@ -5244,9 +5191,9 @@ function PlotterView({ showToast, equipo = EQUIPOS_PLOTTER.i3200 }) {
       {/* KPIs */}
       <div style={{ display:"grid", gridTemplateColumns:"repeat(3,1fr)", gap:14, marginBottom:20 }}>
         {[
-          { label:`Total ${anioVer}`, valor:`${totalAnio.toLocaleString("es-AR",{maximumFractionDigits:1})} m²`, sub:`${(totalAnio/SQ_FT_TO_M2).toLocaleString("es-AR",{maximumFractionDigits:0})} sq ft` },
-          { label:"Promedio mensual", valor:`${(delAnio.length>0?totalAnio/delAnio.length:0).toLocaleString("es-AR",{maximumFractionDigits:1})} m²`, sub:`${delAnio.length} meses cargados` },
-          { label:"Total histórico", valor:`${registros.reduce((s,r)=>s+r.m2,0).toLocaleString("es-AR",{maximumFractionDigits:1})} m²`, sub:"desde el inicio" },
+          { label:`Total ${anioVer}`, valor:`${totalAnio.toLocaleString("es-AR",{maximumFractionDigits:1})} m²`, sub: ancho ? `${fmtML(totalAnio)} · ${(totalAnio/SQ_FT_TO_M2).toLocaleString("es-AR",{maximumFractionDigits:0})} sq ft` : `${(totalAnio/SQ_FT_TO_M2).toLocaleString("es-AR",{maximumFractionDigits:0})} sq ft` },
+          { label:"Promedio mensual", valor:`${(delAnio.length>0?totalAnio/delAnio.length:0).toLocaleString("es-AR",{maximumFractionDigits:1})} m²`, sub: ancho ? `${fmtML(delAnio.length>0?totalAnio/delAnio.length:0)} · ${delAnio.length} meses cargados` : `${delAnio.length} meses cargados` },
+          { label:"Total histórico", valor:`${registros.reduce((s,r)=>s+r.m2,0).toLocaleString("es-AR",{maximumFractionDigits:1})} m²`, sub: ancho ? `${fmtML(registros.reduce((s,r)=>s+r.m2,0))} · desde el inicio` : "desde el inicio" },
         ].map((k,i)=>(
           <div key={i} style={{ background:"#fff", borderRadius:14, boxShadow:"0 2px 14px rgba(var(--c-pri-rgb),.07)", padding:"16px 20px" }}>
             <div style={{ fontSize:11, fontWeight:600, color:"#a09080", textTransform:"uppercase", letterSpacing:".7px", marginBottom:6 }}>{k.label}</div>
@@ -5259,7 +5206,7 @@ function PlotterView({ showToast, equipo = EQUIPOS_PLOTTER.i3200 }) {
       {/* Gráfico de barras mensual */}
       <div style={{ background:"#fff", borderRadius:14, boxShadow:"0 2px 14px rgba(var(--c-pri-rgb),.07)", padding:"22px 24px", marginBottom:20 }}>
         <div style={{ fontWeight:700, fontSize:15, color:"#1a2340", marginBottom:4 }}>📊 m² impresos por mes — {anioVer}</div>
-        <div style={{ fontSize:12, color:"#a09080", marginBottom:18 }}>1 sq ft = 0.0929 m²</div>
+        <div style={{ fontSize:12, color:"#a09080", marginBottom:18 }}>1 sq ft = 0.0929 m²{ancho > 0 && ` · material de ${Math.round(ancho*100)} cm de ancho: metros lineales (ml) = m² ÷ ${ancho.toLocaleString("es-AR")}`}</div>
         {delAnio.length===0 ? (
           <div style={{ textAlign:"center", padding:"32px 0", color:"#a09080", fontSize:13 }}>Sin datos para {anioVer} — cargá el primer mes</div>
         ) : (
@@ -5269,7 +5216,7 @@ function PlotterView({ showToast, equipo = EQUIPOS_PLOTTER.i3200 }) {
               const h = r ? Math.max((r.m2/maxM2)*160, 4) : 0;
               return (
                 <div key={i} style={{ flex:1, display:"flex", flexDirection:"column", alignItems:"center", gap:4 }}>
-                  {r && <div style={{ fontSize:9, fontWeight:700, color:"var(--c-pri)" }}>{fmt(r.m2)}</div>}
+                  {r && <div style={{ fontSize:9, fontWeight:700, color:"var(--c-pri)", textAlign:"center", lineHeight:1.3 }}>{fmt(r.m2)}{ancho > 0 && <div style={{ color:"#1a2340", fontWeight:600 }}>{fmt(ml(r.m2))} ml</div>}</div>}
                   <div style={{ width:"100%", borderRadius:"4px 4px 0 0", transition:"height .4s",
                     height:h, background:r?"var(--c-pri)":"var(--c-row2)",
                     minHeight: r?4:0 }}/>
@@ -5301,7 +5248,7 @@ function PlotterView({ showToast, equipo = EQUIPOS_PLOTTER.i3200 }) {
             })}
           </div>
           <div style={{ marginTop:12, textAlign:"right", fontSize:13, color:"#a09080" }}>
-            Total acumulado: <strong style={{color:"#1a2340"}}>{Math.round(acumulado[acumulado.length-1]?.acum||0).toLocaleString("es-AR")} m²</strong>
+            Total acumulado: <strong style={{color:"#1a2340"}}>{Math.round(acumulado[acumulado.length-1]?.acum||0).toLocaleString("es-AR")} m²</strong>{ancho > 0 && <> · <strong style={{color:"#1a2340"}}>{Math.round(ml(acumulado[acumulado.length-1]?.acum||0)).toLocaleString("es-AR")} m lineales</strong></>}
           </div>
         </div>
       )}
@@ -5311,7 +5258,7 @@ function PlotterView({ showToast, equipo = EQUIPOS_PLOTTER.i3200 }) {
         <div style={{ background:"#fff", borderRadius:14, boxShadow:"0 2px 14px rgba(var(--c-pri-rgb),.07)", overflow:"hidden" }}>
           <table style={{ width:"100%", borderCollapse:"collapse", fontSize:13 }}>
             <thead><tr style={{ background:"var(--c-soft)" }}>
-              {["Período","Sq Ft","m²","Notas",""].map(h=>(
+              {["Período","Sq Ft","m²", ...(ancho ? ["Metros lineales"] : []),"Notas",""].map(h=>(
                 <th key={h} style={{ padding:"11px 16px", textAlign:"left", fontSize:11, fontWeight:700, color:"#a09080", textTransform:"uppercase", letterSpacing:".6px", borderBottom:"1px solid var(--c-border)" }}>{h}</th>
               ))}
             </tr></thead>
@@ -5321,6 +5268,7 @@ function PlotterView({ showToast, equipo = EQUIPOS_PLOTTER.i3200 }) {
                   <td style={{ padding:"11px 16px", fontWeight:700, color:"#1a2340" }}>{MESES[r.mes]} {r.anio}</td>
                   <td style={{ padding:"11px 16px", color:"#4a5568" }}>{r.sqft.toLocaleString("es-AR",{maximumFractionDigits:1})}</td>
                   <td style={{ padding:"11px 16px", fontWeight:700, color:"var(--c-pri)" }}>{r.m2.toLocaleString("es-AR",{maximumFractionDigits:2})} m²</td>
+                  {ancho > 0 && <td style={{ padding:"11px 16px", fontWeight:700, color:"#1a2340" }}>{ml(r.m2).toLocaleString("es-AR",{maximumFractionDigits:1})} m</td>}
                   <td style={{ padding:"11px 16px", color:"#a09080", fontStyle:"italic" }}>{r.nota||"—"}</td>
                   <td style={{ padding:"11px 14px" }}>
                     <div style={{ display:"flex", gap:6 }}>
